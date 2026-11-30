@@ -9,6 +9,7 @@
 
 #if WITH_DEV_AUTOMATION_TESTS
 #include "Misc/AutomationTest.h"
+#include "PhysicsEngine/BodyInstance.h"
 #include "Algo/Reverse.h"
 #include "UObject/UnrealType.h"
 #include <limits>
@@ -2436,7 +2437,7 @@ bool FSwarmAutoRebalanceTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Arm keeps its reduced count while deferred"), Arm->GetInstanceCount(), 21);
 
 	Boss->EndDamageWindow();
-	Boss->Tick(0.0f);
+	Boss->Tick(Duration * 0.25f);
 	TestFalse(TEXT("Closing the window rebalances on the next Tick"), Boss->IsRebalancePending());
 	TestEqual(TEXT("Torso sends six"), Torso->GetInstanceCount(), 54);
 	TestEqual(TEXT("Arm receives six"), Arm->GetInstanceCount(), 27);
@@ -2447,16 +2448,48 @@ bool FSwarmAutoRebalanceTest::RunTest(const FString& Parameters)
 	// 가까운 목표끼리 짝지으면 구체 간격(22cm) 근처에 머문다. 여유를 두고 간격의 2배를 상한으로 본다.
 	TestTrue(TEXT("Nearest assignment keeps torso moves short"), TorsoAverageMove < 44.0);
 
-	Boss->Tick(Duration);
-	TestFalse(TEXT("Movement finishes and Tick turns off"), Boss->IsActorTickEnabled());
+	// 구체 보간이 아직 끝나지 않은 프레임에도 Sweep이 실제 ISM 중심에서 해당 인스턴스를 찾아야 한다.
+	FCollisionObjectQueryParams ObjectQuery;
+	ObjectQuery.AddObjectTypesToQuery(ECC_GameTraceChannel3);
+	for (const FSwarmParticle& Particle : Boss->GetParticles())
+	{
+		if (!Particle.bActive)
+		{
+			continue;
+		}
 
-	// 피해 구간 없이 지우면 다음 Tick에 바로 재분배한다.
+		UInstancedStaticMeshComponent* Instances = Boss->GetPartInstances(Particle.PartId);
+		FTransform InstanceWorld;
+		if (!TestTrue(TEXT("Active particle has a world transform"),
+			Instances->GetInstanceTransform(Particle.InstanceIndex, InstanceWorld, /*bWorldSpace=*/true)))
+		{
+			continue;
+		}
+
+		const FVector Center = InstanceWorld.GetLocation();
+		const FBodyInstance* Body = Instances->GetBodyInstance(NAME_None, /*bGetWelded=*/false, Particle.InstanceIndex);
+		TestTrue(TEXT("Collision body matches the applied position"),
+			Body && Body->GetUnrealWorldTransform().GetLocation().Equals(Center, 0.01));
+
+		TArray<FHitResult> Hits;
+		const FVector Offset(15.0, 0.0, 0.0);
+		World->SweepMultiByObjectType(Hits, Center - Offset, Center + Offset, FQuat::Identity, ObjectQuery,
+			FCollisionShape::MakeSphere(0.5f));
+		TestTrue(TEXT("Sweep finds the particle at its applied position"),
+			Hits.ContainsByPredicate([&](const FHitResult& Hit)
+			{
+				return Hit.GetComponent() == Instances && Hit.Item == Particle.InstanceIndex;
+			}));
+	}
+
+	// 이동 중 피해 구간 없이 지워도 다음 Tick에 재분배한다.
 	Boss->RemoveInstance(Torso, 0);
 	Boss->Tick(0.0f);
 	TestFalse(TEXT("Loss without a window rebalances on the next Tick"), Boss->IsRebalancePending());
 	TestEqual(TEXT("Remainder stays on torso"), Torso->GetInstanceCount(), 54);
 	TestEqual(TEXT("Arm gives one back"), Arm->GetInstanceCount(), 26);
 	Boss->Tick(Duration);
+	TestFalse(TEXT("Movement finishes and Tick turns off"), Boss->IsActorTickEnabled());
 
 	// 자동 재분배를 끄면 손실만 반영한다.
 	Boss->SetAutoRebalanceOnLoss(false);

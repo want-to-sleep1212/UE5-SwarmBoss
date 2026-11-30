@@ -132,6 +132,16 @@ private:
 	friend class FSwarmAutoRebalanceTest;
 	friend class FSwarmJointPoseTest;
 
+	struct FRebalancePlacement
+	{
+		TMap<ESwarmPartId, FVector> HalfExtents;
+		TMap<ESwarmPartId, FTransform> RelativeTransforms;
+		TMap<ESwarmPartId, FTransform> WorldTransforms;
+		TMap<ESwarmPartId, FTransform> PreviousWorldTransforms;
+		TSet<ESwarmPartId> MovedParts;
+		TArray<FSwarmParticle> Particles;
+	};
+
 	// 재구성 목표를 배정한 시점부터 도착까지의 게임 시간(초). 변경한 값은 다음 목표 배정부터 적용한다.
 	UPROPERTY(EditAnywhere, Category="Swarm|Movement", meta=(ClampMin="0.01", UIMin="0.01", Units="s"))
 	float ReconstructionDuration = 0.8f;
@@ -143,9 +153,17 @@ private:
 	bool ValidateFormDefinition(const USwarmFormDefinition& Definition) const;
 	void SyncPartInstances(const USwarmFormDefinition& Definition);
 	void ApplyPartPlacement(bool bPreserveParticleWorldPositions);
-	bool RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts);
+	void CalculatePartPlacement(FRebalancePlacement& Placement) const;
+	int32 ApplyPartTransforms(const FRebalancePlacement& Placement, bool bDeferBodyTransforms);
+	bool PrepareRebalanceParticles(FRebalancePlacement& Placement, const TMap<int32, ESwarmPartId>& Destinations) const;
+	bool RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts,
+		float DeltaTime = 0.0f, TOptional<bool>* OutMovement = nullptr);
+	bool RebalancePartsFromDefinition(float DeltaTime, TOptional<bool>* OutMovement);
+	bool TransferParticleToPosition(int32 ParticleId, ESwarmPartId DestinationPartId,
+		const FVector* FinalLocalPosition, const FVector* FinalLocalTarget);
 
-	FVector GetJointWorldLocation(ESwarmPartId FirstPartId, ESwarmPartId SecondPartId) const;
+	FVector GetJointWorldLocation(ESwarmPartId FirstPartId, ESwarmPartId SecondPartId,
+		const FRebalancePlacement* Placement = nullptr) const;
 
 	// Part의 자세 검사를 마친 Pose를 저장하고, 그 부위 ISM의 상대 위치·회전 하나만 다시 설정한다. 자식 부위는 부착 계층으로 따라 돈다.
 	bool ApplyPartPose(FSwarmPart& Part, const FQuat& Pose);
@@ -153,7 +171,7 @@ private:
 		const TSet<int32>& ExcludedParticleIds) const;
 
 	FSwarmPart* FindPartByComponent(const UPrimitiveComponent* HitComponent);
-	bool UpdateParticleMovement(float DeltaTime);
+	bool UpdateParticleMovement(float DeltaTime, const FRebalancePlacement* Placement = nullptr, bool* OutApplied = nullptr);
 
 	// 초기 생성할 부위의 도형·종횡비·배분 가중치를 담은 형태 데이터. 비어 있으면 생성하지 않는다.
 	// 부위별 ISM은 생성 시점에 이 데이터의 부위 목록대로 만들어진다.
