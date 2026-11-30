@@ -14,7 +14,7 @@ struct FSwarmAssignSettings
 	// 한 번의 배정에서 도미노 고치기를 시도할 최대 수. 0이면 고치지 않는다(그리디 결과 그대로).
 	int32 MaxLongMoveRepairs = 50;
 
-	// 도미노 하나를 찾을 때 꺼내 볼 최대 구체 수. 넘으면 그 먼 이동은 그대로 둔다.
+	// 도미노에서 방향 조건별 BFS 한 번에 꺼내 볼 최대 구체 수.
 	int32 MaxSearchNodes = 4096;
 };
 
@@ -24,6 +24,20 @@ struct FSwarmAssignTimings
 	double GridMs = 0.0;
 	double FindNearestMs = 0.0; // 목표별 최근접 탐색과 즉시 배정.
 	double DominoMs = 0.0;
+	double DominoSetupMs = 0.0;
+	double DominoCollectMs = 0.0;
+	double DominoSortAndStoreMs = 0.0;
+	double DominoBFSMs = 0.0;
+	double DominoApplyMs = 0.0;
+};
+
+// 방향 조건별 BFS 횟수, 실패 횟수, 꺼내 본 구체 수와 처음 만든 주변 목표 목록 수.
+struct FSwarmDominoPassStats
+{
+	int32 Searches = 0;
+	int32 Failures = 0;
+	int64 Expanded = 0;
+	int32 RangeQueries = 0;
 };
 
 // 배정 결과 통계. 거리는 cm.
@@ -38,6 +52,9 @@ struct FSwarmAssignStats
 	// 도미노 전(그리디 직후) 먼 이동 수와, 도미노로 고친 수.
 	int32 GreedyLongMoves = 0;
 	int32 Repaired = 0;
+
+	// 내적 0.5, 내적 0, 방향 제한 없음 순서의 도미노 탐색 통계.
+	FSwarmDominoPassStats DominoPasses[3];
 
 	// 최근접 배정의 마지막 방문 겹별 목표 수. 0은 시작 칸, 3은 3겹 이상이다.
 	int32 SearchRingCounts[4] = {};

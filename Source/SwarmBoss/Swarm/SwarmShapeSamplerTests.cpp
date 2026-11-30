@@ -2257,6 +2257,34 @@ bool FSwarmTargetAssignerTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Every move is one slot"), Stats.MaxMove, Spacing, 1.e-6);
 	}
 
+	// 옆쪽 첫 연결의 내적이 0.5 미만이고 0 이상이므로 두 번째 탐색에서 사슬을 찾는다.
+	const FVector SideStart(0.0, 20.0, 0.0);
+	const TArray<FVector> SideStarts{FVector::ZeroVector, SideStart};
+	const TArray<FVector> SideTargets{SideStart, FVector(43.0, 12.0, 0.0)};
+	if (TestTrue(TEXT("Sideways chain assignment succeeds"),
+		FSwarmTargetAssigner::Assign(SideStarts, SideTargets, Settings, Assignment, &Stats)))
+	{
+		TestEqual(TEXT("The 60-degree search fails"), Stats.DominoPasses[0].Failures, 1);
+		TestEqual(TEXT("The forward hemisphere search runs"), Stats.DominoPasses[1].Searches, 1);
+		TestEqual(TEXT("The forward hemisphere finds a chain"), Stats.DominoPasses[1].Failures, 0);
+		TestEqual(TEXT("No unrestricted search needed"), Stats.DominoPasses[2].Searches, 0);
+		TestEqual(TEXT("The sideways chain fixes the long move"), Stats.LongMoves, 0);
+	}
+
+	// 첫 연결이 빈 목표 반대 방향이다. 방향 제한을 모두 풀어야 뒤로 돌아 빈 목표에 닿는다.
+	const FVector BackStart(-8.0, 15.0, 0.0);
+	const FVector DetourStart(23.0, 40.0, 0.0);
+	const TArray<FVector> DetourStarts{FVector::ZeroVector, BackStart, DetourStart};
+	const TArray<FVector> DetourTargets{BackStart, DetourStart, FVector(52.0, 18.0, 0.0)};
+	if (TestTrue(TEXT("Backward detour assignment succeeds"),
+		FSwarmTargetAssigner::Assign(DetourStarts, DetourTargets, Settings, Assignment, &Stats)))
+	{
+		TestEqual(TEXT("The forward hemisphere cannot take the detour"), Stats.DominoPasses[1].Failures, 1);
+		TestEqual(TEXT("The unrestricted search runs"), Stats.DominoPasses[2].Searches, 1);
+		TestEqual(TEXT("The unrestricted search finds the detour"), Stats.DominoPasses[2].Failures, 0);
+		TestEqual(TEXT("The detour fixes the long move"), Stats.LongMoves, 0);
+	}
+
 	// 기준 이내로 갈 수 있는 목표가 없으면 고칠 수 없어 그리디 결과를 그대로 둔다.
 	const TArray<FVector> FarStarts{FVector(0.0), FVector(500.0, 0.0, 0.0)};
 	const TArray<FVector> FarTargets{FVector(0.0), FVector(1000.0, 0.0, 0.0)};
@@ -2266,6 +2294,8 @@ bool FSwarmTargetAssignerTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Unrepairable keeps the greedy result"), Assignment[0] == 0 && Assignment[1] == 1);
 		TestEqual(TEXT("Unrepairable long move stays"), Stats.LongMoves, 1);
 		TestEqual(TEXT("Unrepairable is not counted as repaired"), Stats.Repaired, 0);
+		TestEqual(TEXT("All three searches fail"), Stats.DominoPasses[0].Failures +
+			Stats.DominoPasses[1].Failures + Stats.DominoPasses[2].Failures, 3);
 	}
 
 	// 6×6×6 격자 가운데 줄(y = z = 2)의 구체 6개가 빠진 터널이 있고, 같은 수의 구체가 x = 5 면 바로 바깥(x = 6) 한 칸에 있다.

@@ -151,8 +151,11 @@ namespace
 
 		// 도미노용 목표 격자에서 부위 로컬 시작점 Point와 Radius 이내인 목표의 인덱스를 Out에 담는다.
 		// 기존 Out은 비우고 가까운 순서로 기록한다. 같은 거리에서는 목표 인덱스가 작은 쪽이 먼저다.
-		void FindWithin(const FVector& Point, double Radius, TArray<int32>& Out) const
+		// 주변 칸에서 후보를 모으는 시간과, 정렬해 Out으로 옮기는 시간을 사이클 단위로 누적한다.
+		void FindWithin(const FVector& Point, double Radius, TArray<int32>& Out,
+			uint64& CollectCycles, uint64& SortAndStoreCycles) const
 		{
+			const uint64 CollectStart = FPlatformTime::Cycles64();
 			Out.Reset();
 			const FIntVector Lo = ToCell(Point - FVector(Radius), CellSize);
 			const FIntVector Hi = ToCell(Point + FVector(Radius), CellSize);
@@ -181,6 +184,7 @@ namespace
 				}
 			}
 
+			const uint64 SortStart = FPlatformTime::Cycles64();
 			Found.Sort([](const TPair<double, int32>& A, const TPair<double, int32>& B)
 			{
 				return A.Key != B.Key ? A.Key < B.Key : A.Value < B.Value;
@@ -190,6 +194,9 @@ namespace
 			{
 				Out.Add(Pair.Value);
 			}
+
+			SortAndStoreCycles += FPlatformTime::Cycles64() - SortStart;
+			CollectCycles += SortStart - CollectStart;
 		}
 
 	private:
@@ -207,10 +214,14 @@ namespace
 	// 건드리는 구체 수가 가장 적은 사슬이고, 사슬을 따라 짝을 한 칸씩 옮기면 사슬 안 모든 이동이 기준 이내다.
 	// 비용 변화(새 거리 - 옛 거리)가 음수일 수 있어 다익스트라 대신 간선 수만 세는 BFS를 쓴다.
 	// 경로를 못 찾거나 탐색 노드가 MaxSearchNodes를 넘으면 그 짝은 그리디 결과 그대로 둔다.
+	// 현재 구체에서 다음 구체의 시작점으로 향하는 방향을 빈 목표 방향과 비교한다. 내적 0.5, 0, 방향 제한 없음 순으로 재시도한다.
+// Stats에 단계별 시간과 방향 조건별 탐색 결과를 기록한다.
 	int32 RepairLongMoves(TConstArrayView<FVector> Starts, TConstArrayView<FVector> Targets, const FPointGrid& Grid,
-		const FSwarmAssignSettings& Settings, TArray<int32>& Assigned)
+		const FSwarmAssignSettings& Settings, TArray<int32>& Assigned, FSwarmAssignStats& Stats)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_Domino);
+		const uint64 SetupStart = FPlatformTime::Cycles64();
+		FSwarmAssignTimings& Timings = Stats.Timings;
 		const int32 Count = Starts.Num();
 		const double Threshold = Settings.LongMoveThreshold;
 		const double ThresholdSquared = Threshold * Threshold;
@@ -230,6 +241,7 @@ namespace
 
 		if (LongStarts.IsEmpty() || Settings.MaxLongMoveRepairs <= 0)
 		{
+			Timings.DominoSetupMs = FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - SetupStart);
 			return 0;
 		}
 
@@ -260,6 +272,12 @@ namespace
 		TArray<int32> Queue;
 		int32 Repaired = 0;
 		int32 Attempts = 0;
+		int32 SearchStamp = 0;
+		uint64 CollectCycles = 0;
+		uint64 SortAndStoreCycles = 0;
+		uint64 BFSCycles = 0;
+		uint64 ApplyCycles = 0;
+		Timings.DominoSetupMs = FPlatformTime::ToMilliseconds64(FPlatformTime::Cycles64() - SetupStart);
 
 		for (const TPair<double, int32>& Long : LongStarts)
 		{
@@ -280,44 +298,79 @@ namespace
 			++Attempts;
 			Assigned[First] = INDEX_NONE;
 			Owner[Goal] = INDEX_NONE;
-			Queue.Reset();
-			Queue.Add(First);
 			bool bFound = false;
-
-			for (int32 Head = 0; Head < Queue.Num() && Head < Settings.MaxSearchNodes && !bFound; ++Head)
+			const uint64 BFSStart = FPlatformTime::Cycles64();
+			for (int32 Pass = 0; Pass < UE_ARRAY_COUNT(Stats.DominoPasses) && !bFound; ++Pass)
 			{
-				const int32 Particle = Queue[Head];
+				FSwarmDominoPassStats& PassStats = Stats.DominoPasses[Pass];
+				++PassStats.Searches;
+				++SearchStamp;
+				Queue.Reset();
+				Queue.Add(First);
 
-				if (!bReachableBuilt[Particle])
+				const bool bLimitDirection = Pass < 2;
+				const bool bLimitTo60Degrees = Pass == 0;
+				int32 Head = 0;
+
+				for (; Head < Queue.Num() && Head < Settings.MaxSearchNodes && !bFound; ++Head)
 				{
-					Grid.FindWithin(Starts[Particle], Threshold, Reachable[Particle]);
-					bReachableBuilt[Particle] = true;
+					const int32 Particle = Queue[Head];
+					const FVector& Start = Starts[Particle];
+					const FVector ToGoal = Targets[Goal] - Start;
+					const double GoalLengthSquared = bLimitTo60Degrees ? ToGoal.SizeSquared() : 0.0;
+					if (!bReachableBuilt[Particle])
+					{
+						Grid.FindWithin(Start, Threshold, Reachable[Particle], CollectCycles, SortAndStoreCycles);
+						bReachableBuilt[Particle] = true;
+						++PassStats.RangeQueries;
+					}
+
+					for (int32 Target : Reachable[Particle])
+					{
+						if (VisitStamp[Target] == SearchStamp || Target == Assigned[Particle])
+						{
+							continue;
+						}
+
+						const int32 Next = Owner[Target];
+						if (bLimitDirection && Next != INDEX_NONE)
+						{
+							const FVector ToNext = Starts[Next] - Start;
+							const double Dot = FVector::DotProduct(ToNext, ToGoal);
+							// 내적을 길이로 나누는 대신 제곱해서 비교한다. 길이가 0이면 통과시킨다.
+							if (Dot < 0.0 || (bLimitTo60Degrees &&
+								FMath::Square(Dot) < 0.25 * ToNext.SizeSquared() * GoalLengthSquared))
+							{
+								continue;
+							}
+						}
+
+						VisitStamp[Target] = SearchStamp;
+						Via[Target] = Particle;
+						if (Next == INDEX_NONE)
+						{
+							bFound = true;
+							break;
+						}
+
+						Queue.Add(Next);
+					}
 				}
 
-				for (int32 Target : Reachable[Particle])
+				PassStats.Expanded += Head;
+				if (!bFound)
 				{
-					if (VisitStamp[Target] == Attempts || Target == Assigned[Particle])
-					{
-						continue;
-					}
-
-					VisitStamp[Target] = Attempts;
-					Via[Target] = Particle;
-
-					if (Owner[Target] == INDEX_NONE)
-					{
-						bFound = true;
-						break;
-					}
-
-					Queue.Add(Owner[Target]);
+					++PassStats.Failures;
 				}
 			}
 
+			const uint64 ApplyStart = FPlatformTime::Cycles64();
+			BFSCycles += ApplyStart - BFSStart;
 			if (!bFound)
 			{
 				Assigned[First] = Goal;
 				Owner[Goal] = First;
+				ApplyCycles += FPlatformTime::Cycles64() - ApplyStart;
 				continue;
 			}
 
@@ -332,8 +385,13 @@ namespace
 			}
 
 			++Repaired;
+			ApplyCycles += FPlatformTime::Cycles64() - ApplyStart;
 		}
 
+		Timings.DominoCollectMs = FPlatformTime::ToMilliseconds64(CollectCycles);
+		Timings.DominoSortAndStoreMs = FPlatformTime::ToMilliseconds64(SortAndStoreCycles);
+		Timings.DominoBFSMs = FPlatformTime::ToMilliseconds64(BFSCycles - CollectCycles - SortAndStoreCycles);
+		Timings.DominoApplyMs = FPlatformTime::ToMilliseconds64(ApplyCycles);
 		return Repaired;
 	}
 }
@@ -391,7 +449,7 @@ bool FSwarmTargetAssigner::Assign(TConstArrayView<FVector> Starts, TConstArrayVi
 		{
 			const FPointGrid TargetGrid(Targets, Settings.CellSize);
 			Stats.Timings.GridMs += FinishStage();
-			Stats.Repaired = RepairLongMoves(Starts, Targets, TargetGrid, Settings, OutTargetIndices);
+			Stats.Repaired = RepairLongMoves(Starts, Targets, TargetGrid, Settings, OutTargetIndices, Stats);
 			Stats.Timings.DominoMs = FinishStage();
 		}
 

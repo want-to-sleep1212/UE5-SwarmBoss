@@ -1307,6 +1307,7 @@ bool ASwarmBossManager::RebalanceParts(ESwarmPartId FirstPartId, ESwarmPartId Se
 // 새 배치의 관절과 부위에 대한 전달·배정을 먼저 계산한다. 구체는 재배치 전 월드 위치를 출발점으로 사용한다.
 // 준비가 성공하면 DeltaTime만큼 이동한 위치로 적용한다. 직접 호출은 DeltaTime이 0이라 현재 월드 위치를 유지한다.
 // OutMovement가 있으면 실제 적용한 경우에만 이후 이동이 남았는지 기록한다.
+// 부위별 도미노 탐색의 단계별 시간과 방향 조건별 결과를 합산해 로그에 남긴다.
 // 재구성 시간이 유효한 양수가 아니면 거부한다. 모든 부위가 이미 목표 개수이면 아무것도 바꾸지 않고 true를 반환한다.
 // 전달이 일부만 성공하면 성공한 변경은 유지하고 false를 반환한다.
 bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts,
@@ -1318,6 +1319,16 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 	const double RebalanceStart = FPlatformTime::Seconds();
 	double AssignMs = 0.0;
 	auto MillisecondsSince = [](double Since) { return (FPlatformTime::Seconds() - Since) * 1000.0; };
+
+	// 도미노 단계별 시간과 배정 결과를 부위 전체에서 합산한다.
+	int32 AssignedParticles = 0;
+	double AssignMoveSum = 0.0;
+	double AssignMaxMove = 0.0;
+	int32 AssignGreedyLongMoves = 0;
+	int32 AssignLongMoves = 0;
+	int32 AssignRepairs = 0;
+	FSwarmAssignTimings AssignTimings;
+	FSwarmDominoPassStats DominoPasses[3];
 
 	if (!FMath::IsFinite(ReconstructionDuration) || ReconstructionDuration <= 0.0f || PartTargetCounts.Num() < 2)
 	{
@@ -1523,8 +1534,9 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		AssignSettings.MaxLongMoveRepairs = MaxLongMoveRepairs;
 
 		TArray<int32> Assignment;
+		FSwarmAssignStats AssignStats;
 
-		if (!FSwarmTargetAssigner::Assign(Starts, Results[Index].Points, AssignSettings, Assignment))
+		if (!FSwarmTargetAssigner::Assign(Starts, Results[Index].Points, AssignSettings, Assignment, &AssignStats))
 		{
 			return false;
 		}
@@ -1537,6 +1549,28 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		}
 
 		AssignMs += MillisecondsSince(AssignStart);
+
+		AssignTimings.DominoMs += AssignStats.Timings.DominoMs;
+		AssignTimings.DominoSetupMs += AssignStats.Timings.DominoSetupMs;
+		AssignTimings.DominoCollectMs += AssignStats.Timings.DominoCollectMs;
+		AssignTimings.DominoSortAndStoreMs += AssignStats.Timings.DominoSortAndStoreMs;
+		AssignTimings.DominoBFSMs += AssignStats.Timings.DominoBFSMs;
+		AssignTimings.DominoApplyMs += AssignStats.Timings.DominoApplyMs;
+		AssignedParticles += TargetCount;
+		AssignMoveSum += AssignStats.AverageMove * TargetCount;
+		AssignMaxMove = FMath::Max(AssignMaxMove, AssignStats.MaxMove);
+		AssignGreedyLongMoves += AssignStats.GreedyLongMoves;
+		AssignLongMoves += AssignStats.LongMoves;
+		AssignRepairs += AssignStats.Repaired;
+
+		for (int32 Pass = 0; Pass < UE_ARRAY_COUNT(DominoPasses); ++Pass)
+		{
+			const FSwarmDominoPassStats& PartPass = AssignStats.DominoPasses[Pass];
+			DominoPasses[Pass].Searches += PartPass.Searches;
+			DominoPasses[Pass].Failures += PartPass.Failures;
+			DominoPasses[Pass].Expanded += PartPass.Expanded;
+			DominoPasses[Pass].RangeQueries += PartPass.RangeQueries;
+		}
 	}
 
 	const double PlanTotalMs = MillisecondsSince(RebalanceStart);
@@ -1550,6 +1584,21 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 	UE_LOG(LogSwarmBossManager, Display,
 		TEXT("Rebalance timing %s: Total=%.2fms Prepare=%.2fms PlacementPlan=%.2fms TransferPlan=%.2fms Assign=%.2fms"),
 		*GetName(), MillisecondsSince(RebalanceStart), PlanTotalMs, PlacementMs, TransferMs, AssignMs);
+
+	UE_LOG(LogSwarmBossManager, Display,
+		TEXT("Domino timing %s: Total=%.3fms Setup=%.3fms Collect=%.3fms SortAndStore=%.3fms BFS=%.3fms Apply=%.3fms"),
+		*GetName(), AssignTimings.DominoMs, AssignTimings.DominoSetupMs, AssignTimings.DominoCollectMs,
+		AssignTimings.DominoSortAndStoreMs, AssignTimings.DominoBFSMs, AssignTimings.DominoApplyMs);
+
+	UE_LOG(LogSwarmBossManager, Display,
+		TEXT("Domino result %s: Particles=%d AvgMove=%.2fcm MaxMove=%.2fcm GreedyLong=%d Long=%d Repaired=%d ")
+		TEXT("Dot0.5[Tries=%d Failed=%d Expanded=%lld Queries=%d] Dot0[Tries=%d Failed=%d Expanded=%lld Queries=%d] ")
+		TEXT("Unrestricted[Tries=%d Failed=%d Expanded=%lld Queries=%d]"),
+		*GetName(), AssignedParticles, AssignedParticles > 0 ? AssignMoveSum / AssignedParticles : 0.0,
+		AssignMaxMove, AssignGreedyLongMoves, AssignLongMoves, AssignRepairs,
+		DominoPasses[0].Searches, DominoPasses[0].Failures, DominoPasses[0].Expanded, DominoPasses[0].RangeQueries,
+		DominoPasses[1].Searches, DominoPasses[1].Failures, DominoPasses[1].Expanded, DominoPasses[1].RangeQueries,
+		DominoPasses[2].Searches, DominoPasses[2].Failures, DominoPasses[2].Expanded, DominoPasses[2].RangeQueries);
 
 	return bApplied;
 }
