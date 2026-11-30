@@ -1478,7 +1478,7 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 	const double TransferMs = PlanMs + MillisecondsSince(TransferStart);
 
 	// 전달한 구체뿐 아니라 부위의 생존 구체 전체를 새 목표와 1:1로 짝지어 최종 배치가 겹치지 않게 한다.
-	// 가까운 목표끼리 짝지으므로 맞은 곳에서 먼 구체는 거의 움직이지 않고, 빈자리 주변 구체가 조금씩 메운다.
+	// 목표마다 가까운 미배정 구체를 고르고 먼 이동은 도미노로 보정한다.
 	for (int32 Index = 0; Index < PartCount; ++Index)
 	{
 		const ESwarmPartId PartId = PartTargetCounts[Index].Key;
@@ -1516,9 +1516,10 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 
 		const FSwarmSamplingSettings& Sampling = TargetParts[Index]->SamplingSettings;
 		FSwarmAssignSettings AssignSettings;
-		AssignSettings.CandidateCount = AssignCandidateCount;
-		AssignSettings.CellSize = 2.0 * Sampling.ParticleRadius + Sampling.SpacingMargin;
-		AssignSettings.LongMoveThreshold = AssignSettings.CellSize * LongMoveThresholdScale;
+		const double MinimumSpacing = 2.0 * Sampling.ParticleRadius + Sampling.SpacingMargin;
+		// 격자 크기는 탐색 비용만 바꾸고, 도미노의 먼 이동 기준은 구체 중심 최소 간격을 기준으로 유지한다.
+		AssignSettings.CellSize = MinimumSpacing * 2.0;
+		AssignSettings.LongMoveThreshold = MinimumSpacing * LongMoveThresholdScale;
 		AssignSettings.MaxLongMoveRepairs = MaxLongMoveRepairs;
 
 		TArray<int32> Assignment;

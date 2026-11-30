@@ -192,10 +192,6 @@ private:
 	UPROPERTY(EditAnywhere, Category="Swarm|Rebalance")
 	bool bAutoRebalanceOnLoss = true;
 
-	// 재분배 목표 배정에서 구체마다 살펴볼 가까운 목표 후보 수 k.
-	UPROPERTY(EditAnywhere, Category="Swarm|Rebalance", meta=(ClampMin="1", ClampMax="64"))
-	int32 AssignCandidateCount = 12;
-
 	// 먼 이동 기준 = 구체 중심 최소 간격 d × 이 값. 이보다 먼 배정은 도미노로 고치며, 고친 사슬 안 이동은 모두 이 기준 이내다.
 	UPROPERTY(EditAnywhere, Category="Swarm|Rebalance", meta=(ClampMin="0.5", ClampMax="10"))
 	float LongMoveThresholdScale = 2.0f;

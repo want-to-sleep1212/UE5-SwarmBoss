@@ -2119,7 +2119,7 @@ bool FSwarmTargetAssignerTest::RunTest(const FString& Parameters)
 
 		TestTrue(TEXT("Every start keeps its own position"), bSame);
 		TestEqual(TEXT("Identity max move is zero"), Stats.MaxMove, 0.0);
-		TestEqual(TEXT("Identity has no leftovers"), Stats.Leftovers, 0);
+		TestEqual(TEXT("All identity searches end in the starting cell"), Stats.SearchRingCounts[0], Grid.Num());
 	}
 
 	// 격자 전체를 5cm 밀면 모두 바로 옆(원래 칸) 목표로 간다.
@@ -2160,11 +2160,50 @@ bool FSwarmTargetAssignerTest::RunTest(const FString& Parameters)
 		RandomTargets.Add(Random.GetUnitVector() * Random.FRandRange(0.0, 150.0));
 	}
 
+	// 목표가 구체 격자 바깥에 있고 같은 거리에 있는 구체가 있어도 전수 비교와 결과가 같아야 한다.
+	RandomStarts[0] = FVector(20.0, 0.0, 0.0);
+	RandomStarts[1] = RandomStarts[0];
+	RandomTargets[0] = FVector(385.0, -210.0, 77.0);
+	RandomTargets[1] = RandomStarts[0];
+
 	TArray<int32> First;
 	TArray<int32> Second;
 	FSwarmTargetAssigner::Assign(RandomStarts, RandomTargets, Settings, First);
 	FSwarmTargetAssigner::Assign(RandomStarts, RandomTargets, Settings, Second);
 	TestTrue(TEXT("Same input gives the same assignment"), First == Second);
+
+	FSwarmAssignSettings GreedyOnly = Settings;
+	GreedyOnly.MaxLongMoveRepairs = 0;
+	TArray<int32> Expected;
+	Expected.Init(INDEX_NONE, RandomStarts.Num());
+	for (int32 Target = 0; Target < RandomTargets.Num(); ++Target)
+	{
+		int32 BestStart = INDEX_NONE;
+		double BestDistance = TNumericLimits<double>::Max();
+		for (int32 Start = 0; Start < RandomStarts.Num(); ++Start)
+		{
+			const double Distance = FVector::DistSquared(RandomStarts[Start], RandomTargets[Target]);
+			if (Expected[Start] == INDEX_NONE && Distance < BestDistance)
+			{
+				BestStart = Start;
+				BestDistance = Distance;
+			}
+		}
+		Expected[BestStart] = Target;
+	}
+	FSwarmTargetAssigner::Assign(RandomStarts, RandomTargets, GreedyOnly, Assignment, &Stats);
+	TestTrue(TEXT("Each target gets the closest unused start, including equal distances"), Assignment == Expected);
+	TestTrue(TEXT("Sparse searches fall back to direct scans"), Stats.DirectScans > 0);
+
+	for (double Scale : {2.0, 4.0})
+	{
+		FSwarmAssignSettings LargerGrid = Settings;
+		LargerGrid.CellSize *= Scale;
+		TArray<int32> LargerGridAssignment;
+		TestTrue(TEXT("Larger grid assignment succeeds"),
+			FSwarmTargetAssigner::Assign(RandomStarts, RandomTargets, LargerGrid, LargerGridAssignment));
+		TestTrue(TEXT("Changing only grid size preserves target assignment"), LargerGridAssignment == First);
+	}
 
 	TArray<int32> Sorted = First;
 	Sorted.Sort();
@@ -2177,29 +2216,24 @@ bool FSwarmTargetAssignerTest::RunTest(const FString& Parameters)
 
 	TestTrue(TEXT("Every target is used exactly once"), bPermutation);
 
-	// 한 줄로 늘어선 목표 10개와, 한 칸씩 오른쪽으로 밀린 시작 위치 10개. 그리디는 9개를 제자리(이동 0)로 확정하고
-	// 마지막 시작 위치(x = 220)는 후보 2개를 모두 뺏겨 남은 목표(x = 0)로 220cm를 간다.
+	// 목표 10개를 오른쪽부터 처리한다. 그리디는 9개를 제자리로 확정하고,
+	// 가장 왼쪽 목표(x = 0)는 마지막으로 남은 시작점(x = 220)을 배정받는다.
 	// 도미노는 이를 "모든 구체가 한 칸(22cm)씩 왼쪽으로" 바꾼다.
 	TArray<FVector> LineTargets;
 	TArray<FVector> LineStarts;
 
 	for (int32 Index = 0; Index < 10; ++Index)
 	{
-		LineTargets.Add(FVector(Index * Spacing, 0.0, 0.0));
+		LineTargets.Add(FVector((9 - Index) * Spacing, 0.0, 0.0));
 		LineStarts.Add(FVector((Index + 1) * Spacing, 0.0, 0.0));
 	}
 
-	FSwarmAssignSettings GreedyOnly = Settings;
-	GreedyOnly.CandidateCount = 2;
-	GreedyOnly.MaxLongMoveRepairs = 0;
-
 	if (TestTrue(TEXT("Greedy line assign succeeds"), FSwarmTargetAssigner::Assign(LineStarts, LineTargets, GreedyOnly, Assignment, &Stats)))
 	{
-		TestEqual(TEXT("Last start falls back to the leftover target"), Assignment[9], 0);
-		TestEqual(TEXT("One leftover"), Stats.Leftovers, 1);
+		TestEqual(TEXT("Last target receives the only remaining start"), Assignment[9], 9);
 		TestEqual(TEXT("One long move"), Stats.LongMoves, 1);
 		TestEqual(TEXT("Nothing repaired without repairs"), Stats.Repaired, 0);
-		TestEqual(TEXT("Leftover moves across the line"), Stats.MaxMove, 10.0 * Spacing, 1.e-6);
+		TestEqual(TEXT("Last start moves across the line"), Stats.MaxMove, 10.0 * Spacing, 1.e-6);
 	}
 
 	// 기준을 1.5칸으로 두면 한 칸 이동만 허용되어 사슬이 하나로 정해진다(기준 2칸이면 두 칸씩 건너뛰는 더 짧은 사슬이 나온다).
@@ -2213,7 +2247,7 @@ bool FSwarmTargetAssignerTest::RunTest(const FString& Parameters)
 
 		for (int32 Index = 0; Index < 10; ++Index)
 		{
-			bShiftedByOne &= Assignment[Index] == Index;
+			bShiftedByOne &= Assignment[Index] == 9 - Index;
 		}
 
 		TestTrue(TEXT("Domino shifts every start one slot"), bShiftedByOne);

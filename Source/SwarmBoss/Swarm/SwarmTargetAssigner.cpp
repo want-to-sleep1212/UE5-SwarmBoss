@@ -5,25 +5,7 @@
 
 namespace
 {
-	// 시작 위치 하나와 후보 목표 하나의 쌍. 비용은 거리 제곱이다(정렬 순서만 쓰므로 루트를 계산하지 않는다).
-	struct FAssignPair
-	{
-		double DistSquared;
-		int32 Start;
-		int32 Target;
-	};
-
-	// 비용이 같으면 시작 번호, 목표 번호 순으로 정해 같은 입력이면 같은 결과가 나오게 한다.
-	bool PairLess(const FAssignPair& A, const FAssignPair& B)
-	{
-		if (A.DistSquared != B.DistSquared)
-		{
-			return A.DistSquared < B.DistSquared;
-		}
-
-		return A.Start != B.Start ? A.Start < B.Start : A.Target < B.Target;
-	}
-
+	// 부위 로컬 좌표를 CellSize 간격의 격자 칸 번호로 바꾼다. 음수 좌표도 칸 경계에서 내림한다.
 	FIntVector ToCell(const FVector& Position, double CellSize)
 	{
 		return FIntVector(
@@ -32,91 +14,143 @@ namespace
 			FMath::FloorToInt32(Position.Z / CellSize));
 	}
 
-	// 목표 위치를 칸 크기 CellSize 격자에 넣어 두고, 한 점에서 가까운 목표 k개를 찾는다.
-	class FTargetGrid
+	// 부위 로컬 좌표의 구체 시작점 또는 목표점을 격자에 담는다.
+	class FPointGrid
 	{
 	public:
-		FTargetGrid(TConstArrayView<FVector> InTargets, double InCellSize)
-			: Targets(InTargets)
+		// InPoints의 인덱스를 CellSize 간격의 격자에 넣고 점이 들어 있는 칸의 범위를 기록한다.
+		FPointGrid(TConstArrayView<FVector> InPoints, double InCellSize)
+			: Points(InPoints)
 			, CellSize(InCellSize)
+			, RemainingPoints(InPoints.Num())
 		{
 			MinCell = FIntVector(MAX_int32);
 			MaxCell = FIntVector(MIN_int32);
 
-			for (int32 Index = 0; Index < Targets.Num(); ++Index)
+			for (int32 Index = 0; Index < Points.Num(); ++Index)
 			{
-				const FIntVector Cell = ToCell(Targets[Index], CellSize);
+				const FIntVector Cell = ToCell(Points[Index], CellSize);
 				Cells.FindOrAdd(Cell).Add(Index);
 				MinCell = FIntVector(FMath::Min(MinCell.X, Cell.X), FMath::Min(MinCell.Y, Cell.Y), FMath::Min(MinCell.Z, Cell.Z));
 				MaxCell = FIntVector(FMath::Max(MaxCell.X, Cell.X), FMath::Max(MaxCell.Y, Cell.Y), FMath::Max(MaxCell.Z, Cell.Z));
 			}
 		}
 
-		// Point의 칸에서 시작해 한 겹(체비쇼프 거리 Ring)씩 넓혀 가며 목표를 모은다. 다음 겹의 칸은 Point에서
-		// 적어도 Ring × CellSize 떨어져 있으므로, k번째로 가까운 목표가 그 안에 있으면 더 넓히지 않는다.
-		// 겹이 목표 격자 전체를 덮으면 목표가 k개보다 적어도 멈춘다. 결과는 가까운 순으로 Out에 덧붙인다.
-		void FindNearest(int32 StartIndex, const FVector& Point, int32 Count, TArray<FAssignPair>& Out) const
+		// 미배정 구체가 남아 있을 때 호출한다. 부위 로컬 목표 Point에서 가장 가까운 시작점 인덱스를 반환하고 격자에서 제거한다.
+		// 같은 거리에서는 인덱스가 작은 구체를 고르며, 마지막으로 방문한 겹과 직접 비교 여부를 Stats에 기록한다.
+		int32 TakeNearest(const FVector& Point, FSwarmAssignStats& Stats)
 		{
 			const FIntVector Center = ToCell(Point, CellSize);
-			TArray<FAssignPair> Found;
+			int32 BestIndex = INDEX_NONE;
+			double BestDistSquared = TNumericLimits<double>::Max();
 
-			for (int32 Ring = 0;; ++Ring)
+			const auto ConsiderPoints = [&](const TArray<int32>& Indices)
 			{
-				const FIntVector Lo(FMath::Max(Center.X - Ring, MinCell.X), FMath::Max(Center.Y - Ring, MinCell.Y),
-					FMath::Max(Center.Z - Ring, MinCell.Z));
-				const FIntVector Hi(FMath::Min(Center.X + Ring, MaxCell.X), FMath::Min(Center.Y + Ring, MaxCell.Y),
-					FMath::Min(Center.Z + Ring, MaxCell.Z));
+				for (int32 Index : Indices)
+				{
+					const double DistSquared = FVector::DistSquared(Point, Points[Index]);
+					if (DistSquared < BestDistSquared || (DistSquared == BestDistSquared && Index < BestIndex))
+					{
+						BestIndex = Index;
+						BestDistSquared = DistSquared;
+					}
+				}
+			};
 
+			// Lo와 Hi 사이의 칸은 모두 이번에 추가된 바깥면에 속한다.
+			const auto VisitFace = [&](const FIntVector& Lo, const FIntVector& Hi)
+			{
 				for (int32 X = Lo.X; X <= Hi.X; ++X)
 				{
 					for (int32 Y = Lo.Y; Y <= Hi.Y; ++Y)
 					{
 						for (int32 Z = Lo.Z; Z <= Hi.Z; ++Z)
 						{
-							const int32 Chebyshev = FMath::Max3(FMath::Abs(X - Center.X), FMath::Abs(Y - Center.Y),
-								FMath::Abs(Z - Center.Z));
-
-							if (Chebyshev != Ring)
+							if (const TArray<int32>* CellPoints = Cells.Find(FIntVector(X, Y, Z)))
 							{
-								continue;
-							}
-
-							if (const TArray<int32>* CellTargets = Cells.Find(FIntVector(X, Y, Z)))
-							{
-								for (int32 Target : *CellTargets)
-								{
-									Found.Add({FVector::DistSquared(Point, Targets[Target]), StartIndex, Target});
-								}
+								ConsiderPoints(*CellPoints);
 							}
 						}
 					}
 				}
+			};
 
-				const bool bCoversGrid = Center.X - Ring <= MinCell.X && Center.Y - Ring <= MinCell.Y
-					&& Center.Z - Ring <= MinCell.Z && Center.X + Ring >= MaxCell.X && Center.Y + Ring >= MaxCell.Y
-					&& Center.Z + Ring >= MaxCell.Z;
+			int32 Ring = 0;
+			for (;; ++Ring)
+			{
+				const FIntVector RingMin = Center - FIntVector(Ring);
+				const FIntVector RingMax = Center + FIntVector(Ring);
+				FIntVector Lo(FMath::Max(RingMin.X, MinCell.X), FMath::Max(RingMin.Y, MinCell.Y), FMath::Max(RingMin.Z, MinCell.Z));
+				FIntVector Hi(FMath::Min(RingMax.X, MaxCell.X), FMath::Min(RingMax.Y, MaxCell.Y), FMath::Min(RingMax.Z, MaxCell.Z));
 
-				if (Found.Num() >= Count)
+				if (Lo.X <= Hi.X && Lo.Y <= Hi.Y && Lo.Z <= Hi.Z)
 				{
-					Found.Sort(PairLess);
-					const double SafeDistance = Ring * CellSize;
-
-					if (Found[Count - 1].DistSquared <= SafeDistance * SafeDistance || bCoversGrid)
+					for (int32 Axis = 0; Axis < 3; ++Axis)
 					{
-						break;
+						// 지나간 면을 범위에서 빼서 다음 축에서 모서리와 꼭짓점을 다시 순회하지 않는다.
+						if (Lo[Axis] == RingMin[Axis])
+						{
+							FIntVector FaceHi = Hi;
+							FaceHi[Axis] = Lo[Axis];
+							VisitFace(Lo, FaceHi);
+							++Lo[Axis];
+						}
+						if (Hi[Axis] == RingMax[Axis] && Lo[Axis] <= Hi[Axis])
+						{
+							FIntVector FaceLo = Lo;
+							FaceLo[Axis] = Hi[Axis];
+							VisitFace(FaceLo, Hi);
+							--Hi[Axis];
+						}
+						if (Lo[Axis] > Hi[Axis])
+						{
+							break;
+						}
 					}
 				}
-				else if (bCoversGrid)
+
+				const bool bCoversGrid = RingMin.X <= MinCell.X && RingMin.Y <= MinCell.Y && RingMin.Z <= MinCell.Z
+					&& RingMax.X >= MaxCell.X && RingMax.Y >= MaxCell.Y && RingMax.Z >= MaxCell.Z;
+
+				// 현재 탐색 범위의 가장 가까운 면까지의 거리가 바깥 후보 거리의 하한이다.
+				const FVector BoundsMin = FVector(RingMin) * CellSize;
+				const FVector BoundsMax = (FVector(RingMax) + FVector(1.0)) * CellSize;
+				const double DistanceToOutside = FMath::Min(
+					(Point - BoundsMin).GetMin(), (BoundsMax - Point).GetMin());
+				if (bCoversGrid || BestDistSquared == 0.0 || (BestIndex != INDEX_NONE && DistanceToOutside > 0.0 &&
+					BestDistSquared < FMath::Square(DistanceToOutside)))
 				{
-					Found.Sort(PairLess);
+					break;
+				}
+
+				// 다음 겹의 칸 수가 남은 구체 수 이상이면 남은 시작점을 직접 비교한다.
+				if (24 * FMath::Square(static_cast<int64>(Ring) + 1) + 2 >= RemainingPoints)
+				{
+					for (const auto& Cell : Cells)
+					{
+						ConsiderPoints(Cell.Value);
+					}
+					++Stats.DirectScans;
 					break;
 				}
 			}
 
-			Out.Append(Found.GetData(), FMath::Min(Count, Found.Num()));
+			++Stats.SearchRingCounts[FMath::Min(Ring, 3)];
+			Stats.MaxSearchRing = FMath::Max(Stats.MaxSearchRing, Ring);
+
+			const FIntVector BestCell = ToCell(Points[BestIndex], CellSize);
+			TArray<int32>& CellPoints = Cells.FindChecked(BestCell);
+			CellPoints.RemoveSingleSwap(BestIndex, EAllowShrinking::No);
+			if (CellPoints.IsEmpty())
+			{
+				Cells.Remove(BestCell);
+			}
+			--RemainingPoints;
+			return BestIndex;
 		}
 
-		// Point에서 Radius 안에 있는 목표 번호를 가까운 순(같으면 번호 순)으로 Out에 담는다.
+		// 도미노용 목표 격자에서 부위 로컬 시작점 Point와 Radius 이내인 목표의 인덱스를 Out에 담는다.
+		// 기존 Out은 비우고 가까운 순서로 기록한다. 같은 거리에서는 목표 인덱스가 작은 쪽이 먼저다.
 		void FindWithin(const FVector& Point, double Radius, TArray<int32>& Out) const
 		{
 			Out.Reset();
@@ -135,7 +169,7 @@ namespace
 						{
 							for (int32 Target : *CellTargets)
 							{
-								const double DistSquared = FVector::DistSquared(Point, Targets[Target]);
+								const double DistSquared = FVector::DistSquared(Point, Points[Target]);
 
 								if (DistSquared <= RadiusSquared)
 								{
@@ -159,8 +193,9 @@ namespace
 		}
 
 	private:
-		TConstArrayView<FVector> Targets;
+		TConstArrayView<FVector> Points;
 		double CellSize;
+		int32 RemainingPoints;
 		TMap<FIntVector, TArray<int32>> Cells;
 		FIntVector MinCell;
 		FIntVector MaxCell;
@@ -172,7 +207,7 @@ namespace
 	// 건드리는 구체 수가 가장 적은 사슬이고, 사슬을 따라 짝을 한 칸씩 옮기면 사슬 안 모든 이동이 기준 이내다.
 	// 비용 변화(새 거리 - 옛 거리)가 음수일 수 있어 다익스트라 대신 간선 수만 세는 BFS를 쓴다.
 	// 경로를 못 찾거나 탐색 노드가 MaxSearchNodes를 넘으면 그 짝은 그리디 결과 그대로 둔다.
-	int32 RepairLongMoves(TConstArrayView<FVector> Starts, TConstArrayView<FVector> Targets, const FTargetGrid& Grid,
+	int32 RepairLongMoves(TConstArrayView<FVector> Starts, TConstArrayView<FVector> Targets, const FPointGrid& Grid,
 		const FSwarmAssignSettings& Settings, TArray<int32>& Assigned)
 	{
 		TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_Domino);
@@ -303,10 +338,9 @@ namespace
 	}
 }
 
-// 1) 목표를 격자에 넣는다. 2) 시작 위치마다 가까운 후보 목표 k개를 찾는다.
-// 3) 모든 후보 쌍을 가까운 순으로 정렬해, 시작 위치와 목표가 둘 다 비어 있으면 짝을 확정한다(그리디).
-// 4) 후보를 모두 뺏긴 시작 위치는 남은 빈 목표 중 가장 가까운 것과 짝짓는다. 남은 수가 적으므로 전부 비교한다.
-// 5) 기준보다 먼 짝을 도미노로 고친다(RepairLongMoves). 6) 이동 거리 통계를 계산한다.
+// 부위 로컬 시작점 Starts를 격자에 넣고, Targets 배열 순서대로 가장 가까운 미배정 구체를 즉시 고른다.
+// 전체 배정 후 기준보다 먼 이동을 도미노로 고친다. OutTargetIndices[i]는 Starts[i]가 받은 Targets 인덱스다.
+// 입력 개수와 격자 설정이 유효하면 true를 반환하고, OutStats가 있으면 거리·탐색 깊이·단계별 시간을 기록한다.
 bool FSwarmTargetAssigner::Assign(TConstArrayView<FVector> Starts, TConstArrayView<FVector> Targets,
 	const FSwarmAssignSettings& Settings, TArray<int32>& OutTargetIndices, FSwarmAssignStats* OutStats)
 {
@@ -314,7 +348,7 @@ bool FSwarmTargetAssigner::Assign(TConstArrayView<FVector> Starts, TConstArrayVi
 	const double StartTime = FPlatformTime::Seconds();
 	OutTargetIndices.Reset();
 
-	if (Starts.Num() != Targets.Num() || Settings.CandidateCount < 1 || !(Settings.CellSize > 0.0))
+	if (Starts.Num() != Targets.Num() || !(Settings.CellSize > 0.0))
 	{
 		return false;
 	}
@@ -324,65 +358,27 @@ bool FSwarmTargetAssigner::Assign(TConstArrayView<FVector> Starts, TConstArrayVi
 
 	if (Count > 0)
 	{
-		const FTargetGrid Grid(Targets, Settings.CellSize);
-		const int32 CandidateCount = FMath::Min(Settings.CandidateCount, Count);
-		TArray<FAssignPair> Pairs;
-		Pairs.Reserve(Count * CandidateCount);
-
-		for (int32 Start = 0; Start < Count; ++Start)
+		double StageStart = FPlatformTime::Seconds();
+		// 현재 단계의 경과 시간(ms)을 반환하고 다음 단계의 시작 시각을 기록한다.
+		const auto FinishStage = [&StageStart]()
 		{
-			Grid.FindNearest(Start, Starts[Start], CandidateCount, Pairs);
-		}
+			const double Now = FPlatformTime::Seconds();
+			const double ElapsedMs = (Now - StageStart) * 1000.0;
+			StageStart = Now;
+			return ElapsedMs;
+		};
 
-		Pairs.Sort(PairLess);
-
-		OutTargetIndices.Init(INDEX_NONE, Count);
-		TArray<bool> TargetTaken;
-		TargetTaken.Init(false, Count);
-
-		for (const FAssignPair& Pair : Pairs)
 		{
-			if (OutTargetIndices[Pair.Start] == INDEX_NONE && !TargetTaken[Pair.Target])
+			FPointGrid StartGrid(Starts, Settings.CellSize);
+			Stats.Timings.GridMs = FinishStage();
+			OutTargetIndices.SetNumUninitialized(Count);
+
+			for (int32 Target = 0; Target < Count; ++Target)
 			{
-				OutTargetIndices[Pair.Start] = Pair.Target;
-				TargetTaken[Pair.Target] = true;
+				const int32 Start = StartGrid.TakeNearest(Targets[Target], Stats);
+				OutTargetIndices[Start] = Target;
 			}
-		}
-
-		TArray<int32> FreeTargets;
-
-		for (int32 Target = 0; Target < Count; ++Target)
-		{
-			if (!TargetTaken[Target])
-			{
-				FreeTargets.Add(Target);
-			}
-		}
-
-		for (int32 Start = 0; Start < Count; ++Start)
-		{
-			if (OutTargetIndices[Start] != INDEX_NONE)
-			{
-				continue;
-			}
-
-			int32 BestSlot = 0;
-			double BestDistSquared = TNumericLimits<double>::Max();
-
-			for (int32 Slot = 0; Slot < FreeTargets.Num(); ++Slot)
-			{
-				const double DistSquared = FVector::DistSquared(Starts[Start], Targets[FreeTargets[Slot]]);
-
-				if (DistSquared < BestDistSquared)
-				{
-					BestDistSquared = DistSquared;
-					BestSlot = Slot;
-				}
-			}
-
-			OutTargetIndices[Start] = FreeTargets[BestSlot];
-			FreeTargets.RemoveAt(BestSlot);
-			++Stats.Leftovers;
+			Stats.Timings.FindNearestMs = FinishStage();
 		}
 
 		for (int32 Start = 0; Start < Count; ++Start)
@@ -390,7 +386,14 @@ bool FSwarmTargetAssigner::Assign(TConstArrayView<FVector> Starts, TConstArrayVi
 			Stats.GreedyLongMoves += FVector::Dist(Starts[Start], Targets[OutTargetIndices[Start]]) > Settings.LongMoveThreshold ? 1 : 0;
 		}
 
-		Stats.Repaired = RepairLongMoves(Starts, Targets, Grid, Settings, OutTargetIndices);
+		StageStart = FPlatformTime::Seconds();
+		if (Stats.GreedyLongMoves > 0 && Settings.MaxLongMoveRepairs > 0)
+		{
+			const FPointGrid TargetGrid(Targets, Settings.CellSize);
+			Stats.Timings.GridMs += FinishStage();
+			Stats.Repaired = RepairLongMoves(Starts, Targets, TargetGrid, Settings, OutTargetIndices);
+			Stats.Timings.DominoMs = FinishStage();
+		}
 
 		double MoveSum = 0.0;
 
