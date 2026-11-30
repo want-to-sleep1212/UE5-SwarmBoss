@@ -140,15 +140,25 @@ bool FSwarmSamplingInvariantTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmSamplingScaleTest, "SwarmBoss.Stage1.DeterminismAndScale",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
+// 같은 시드에서 최초 배치를 재현하고, 선택되지 않은 점을 보관해도 전체 점이 경계와 최소 간격을 지키는지 확인한다.
+// 반지름·간격이나 요청 개수에 따른 도형 크기 변화도 확인한다.
 bool FSwarmSamplingScaleTest::RunTest(const FString& Parameters)
 {
 	FSwarmSamplingSettings Settings;
 	Settings.ParticleCount = 80;
 
 	const auto A = FSwarmShapeSampler::GenerateTargets(Settings);
-	const auto B = FSwarmShapeSampler::GenerateTargets(Settings);
+	const auto B = FSwarmShapeSampler::GenerateTargets(Settings, /*bKeepUnusedPoints=*/true);
 	TestTrue(TEXT("Repeat succeeds"), A.bSuccess && B.bSuccess);
-	TestTrue(TEXT("Same seed produces identical targets"), A.Points == B.Points);
+	TestTrue(TEXT("Keeping unused points preserves the initial targets"), A.Points == B.Points);
+	TestTrue(TEXT("Unused points are kept only on request"), A.UnusedPoints.IsEmpty() && !B.UnusedPoints.IsEmpty());
+
+	TArray<FVector> AllPoints = B.Points;
+	AllPoints.Append(B.UnusedPoints);
+	double MeasuredMinimumDistance = 0.0;
+	TestTrue(TEXT("The entire sample satisfies spacing and bounds"),
+		FSwarmShapeSampler::ValidateTargets(AllPoints, Settings.Shape, B.HalfExtents, B.MinimumDistance, MeasuredMinimumDistance));
+
 
 	Settings.ParticleRadius *= 2;
 	Settings.SpacingMargin *= 2;
@@ -2271,6 +2281,97 @@ bool FSwarmTargetAssignerTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Tunnel repair keeps every target used once"), bTunnelPermutation);
 	}
 
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmInitialTargetReuseTest, "SwarmBoss.Stage2.InitialTargetReuse",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// 피격 뒤 최초 개수로 보충할 때 팔 구체 전체에 최초 목표를 하나씩 배정하고,
+// 최초 개수를 초과해 재샘플링한 뒤에도 원래 최초 목표를 재사용할 수 있는지 확인한다.
+bool FSwarmInitialTargetReuseTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient world"), World))
+	{
+		return false;
+	}
+
+	ASwarmBossManager* Boss = SpawnTwoPartManager(World);
+	if (!TestNotNull(TEXT("Manager"), Boss) || !TestTrue(TEXT("Generate"), Boss->GenerateInitialParts()))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	// 팔 소속 활성 구체에 배정된 도착 좌표를 팔 ISM의 로컬 좌표로 모은다.
+	auto GetArmTargets = [Boss]()
+	{
+		TArray<FVector> Targets;
+		for (const FSwarmParticle& Particle : Boss->GetParticles())
+		{
+			if (Particle.bActive && Particle.PartId == ESwarmPartId::LeftArm)
+			{
+				Targets.Add(Particle.TargetLocalPosition);
+			}
+		}
+		return Targets;
+	};
+
+	const TArray<FVector> InitialArmTargets = GetArmTargets();
+	const TSet<FVector> InitialArmTargetSet(InitialArmTargets);
+	TestEqual(TEXT("Initial arm count"), InitialArmTargetSet.Num(), 30);
+
+	// 새로 들어온 구체를 포함해 각 활성 구체가 서로 다른 최초 목표에 배정됐는지 확인한다.
+	auto CheckInitialTargets = [&]()
+	{
+		const TArray<FVector> ArmTargets = GetArmTargets();
+		const TSet<FVector> ArmTargetSet(ArmTargets);
+		TestEqual(TEXT("Every arm particle has a unique target"), ArmTargetSet.Num(), ArmTargets.Num());
+		TestEqual(TEXT("Arm is restored to its initial target count"), ArmTargetSet.Num(), InitialArmTargetSet.Num());
+		for (const FVector& Target : ArmTargetSet)
+		{
+			TestTrue(TEXT("Assigned arm target belongs to the initial layout"), InitialArmTargetSet.Contains(Target));
+		}
+	};
+
+	UInstancedStaticMeshComponent* Arm = Boss->GetPartInstances(ESwarmPartId::LeftArm);
+	for (int32 Index = 0; Index < 9; ++Index)
+	{
+		TestTrue(TEXT("Remove an arm particle"), Boss->RemoveInstance(Arm, 0));
+	}
+
+	if (TestTrue(TEXT("Refill the arm to 30"), Boss->RebalanceParts(ESwarmPartId::Torso, ESwarmPartId::LeftArm, 51, 30)))
+	{
+		CheckInitialTargets();
+	}
+
+	if (TestTrue(TEXT("Grow the arm beyond the initial points"),
+		Boss->RebalanceParts(ESwarmPartId::Torso, ESwarmPartId::LeftArm, 50, 31)))
+	{
+		const TArray<FVector> GrownArmTargets = GetArmTargets();
+		TestEqual(TEXT("Fallback produces 31 arm targets"), GrownArmTargets.Num(), 31);
+
+		FSwarmSamplingSettings Settings;
+		Settings.Shape = ESwarmPrimitive::Box;
+		Settings.BoxHalfExtents = FVector(0.45, 0.45, 1.0);
+		Settings.ParticleCount = 31;
+		Settings.PackingCoefficient = ManagerPackingCoefficient;
+		Settings.Seed = ASwarmBossManager::GetPartSamplingSeed(ESwarmPartId::LeftArm);
+		Settings.CandidatesPerPoint = 15;
+		const FSwarmSamplingResult Sampled = FSwarmShapeSampler::GenerateTargets(Settings);
+		double MeasuredMinimumDistance = 0.0;
+		TestTrue(TEXT("Resampled arm targets satisfy the boundary and spacing"),
+			Sampled.bSuccess && FSwarmShapeSampler::ValidateTargets(GrownArmTargets, Settings.Shape, Sampled.HalfExtents,
+				Sampled.MinimumDistance, MeasuredMinimumDistance));
+	}
+
+	if (TestTrue(TEXT("Restore the original arm count"), Boss->RebalanceParts(ESwarmPartId::Torso, ESwarmPartId::LeftArm, 51, 30)))
+	{
+		CheckInitialTargets();
+	}
+
+	World->DestroyWorld(false);
 	return true;
 }
 

@@ -184,8 +184,9 @@ bool FSwarmShapeSampler::ValidateTargets(const TArray<FVector>& Points, ESwarmPr
 }
 
 // S.ParticleCount와 구체 간 최소 간격으로 도형 크기를 계산하고, 도형 중심 기준의 구체 좌표를 생성한다.
-// 점이 부족하면 허용 범위 내에서 도형을 확대해 재시도한다. 반환 결과의 bSuccess로 성공 여부를 확인한다.
-FSwarmSamplingResult FSwarmShapeSampler::GenerateTargets(const FSwarmSamplingSettings& S)
+// 점이 부족하면 허용 범위 내에서 도형을 확대해 재시도한다. 성공하면 Points는 요청 개수만큼 채운다.
+// bKeepUnusedPoints가 true이면 성공한 시도에서 뽑히지 않은 유효점도 같은 도형 로컬 좌표로 UnusedPoints에 담는다.
+FSwarmSamplingResult FSwarmShapeSampler::GenerateTargets(const FSwarmSamplingSettings& S, bool bKeepUnusedPoints)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_GenerateTargets);
 	FSwarmSamplingResult Result;
@@ -263,7 +264,12 @@ FSwarmSamplingResult FSwarmShapeSampler::GenerateTargets(const FSwarmSamplingSet
 			{
 				Result.Points.Swap(I, Random.RandRange(I, Result.Points.Num() - 1));
 			}
-			Result.Points.SetNum(S.ParticleCount, EAllowShrinking::No);
+			const int32 UnusedCount = Result.Points.Num() - S.ParticleCount;
+			if (bKeepUnusedPoints && UnusedCount > 0)
+			{
+				Result.UnusedPoints.Append(Result.Points.GetData() + S.ParticleCount, UnusedCount);
+			}
+			Result.Points.SetNum(S.ParticleCount, bKeepUnusedPoints ? EAllowShrinking::Yes : EAllowShrinking::No);
 
 			// 간격·경계는 생성 중 격자 검사로 이미 지켰으므로 O(N²) 전수 검사(ValidateTargets)는 다시 하지 않는다.
 			// 독립 검증은 자동 테스트가 맡는다(2026-11-11 결정, 2026-11-15 적용).

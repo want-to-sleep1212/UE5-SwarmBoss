@@ -80,6 +80,8 @@ struct SWARMBOSS_API FSwarmSamplingResult
 {
 	bool bSuccess = false;
 	TArray<FVector> Points;
+	// 요청한 개수에 포함되지 않은 유효점. bKeepUnusedPoints를 지정한 경우에만 저장한다.
+	TArray<FVector> UnusedPoints;
 	FVector HalfExtents = FVector::ZeroVector;
 	double MinimumDistance = 0.0;
 	// GenerateTargets()는 채우지 않는다(0). 필요하면 ValidateTargets()로 따로 잰다.
@@ -95,7 +97,7 @@ struct SWARMBOSS_API FSwarmSamplingResult
 class SWARMBOSS_API FSwarmShapeSampler
 {
 public:
-	static FSwarmSamplingResult GenerateTargets(const FSwarmSamplingSettings& Settings);
+	static FSwarmSamplingResult GenerateTargets(const FSwarmSamplingSettings& Settings, bool bKeepUnusedPoints = false);
 	static bool Contains(const FVector& Point, ESwarmPrimitive Shape, const FVector& HalfExtents);
 
 	// Point에서 가장 가까운 도형 안의 점. 안에 있으면 그대로, 밖이면 박스는 축마다 범위로 자르고 구는 반지름으로 자른다.

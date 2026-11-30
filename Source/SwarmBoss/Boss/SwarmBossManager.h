@@ -32,6 +32,9 @@ struct FSwarmPart
 	// 마지막 초기 생성에 사용한 도형·간격 설정. 재분배 시 개수만 바꿔 목표 좌표를 생성한다.
 	FSwarmSamplingSettings SamplingSettings;
 
+	// 최초 배치에 쓴 부위 ISM 로컬 목표점, 같은 샘플에서 남은 유효점, 도형 크기·확장 비율.
+	FSwarmSamplingResult InitialTargets;
+
 	// 마지막 초기 생성에 사용한 부위 정의 복사본. 부모·연결점·Gap·회전으로 이 ISM의 위치를 계산한다.
 	// 생성 후 에셋이 바뀌어도 재분배 위치 계산이 생성 당시 구성과 어긋나지 않도록 복사해 둔다.
 	FSwarmPartDefinition Definition;
@@ -187,11 +190,6 @@ private:
 	// 줄이면 샘플링이 빨라지는 대신 배치가 약간 덜 촘촘해질 수 있다(재분배마다 몸 전체를 다시 샘플링하는 비용 절감용).
 	UPROPERTY(EditAnywhere, Category="Swarm|Rebalance", meta=(ClampMin="1", ClampMax="100"))
 	int32 RebalanceCandidatesPerPoint = 15;
-
-	// 측정용: 구체가 움직이는 동안의 이동 갱신 프레임 수, 합계·최대 시간(ms). 이동이 끝나면 한 줄로 남기고 비운다.
-	int32 MovementFrames = 0;
-	double MovementTotalMs = 0.0;
-	double MovementMaxMs = 0.0;
 
 	// 손실 후 아직 재분배하지 않았으면 true. 열린 피해 구간 수가 0이 된 뒤 Tick에서 처리하고 지운다.
 	bool bRebalancePending = false;
