@@ -10,6 +10,9 @@ class UInstancedStaticMeshComponent;
 class UPrimitiveComponent;
 class UStaticMesh;
 class USwarmFormDefinition;
+class USwarmBossAnimationComponent;
+struct FSwarmJumpAttackFrame;
+struct FSwarmJumpAttackPose;
 
 // 초기 생성할 부위와 해당 ISM 컴포넌트 기준의 구체 중심 좌표 목록.
 struct FSwarmPartPlacement
@@ -117,6 +120,9 @@ public:
 	// PartId 부위의 현재 자세. 없는 부위는 회전 없음을 반환한다.
 	FQuat GetPartPose(ESwarmPartId PartId) const;
 
+	// ViewingPlayer의 Pawn이 서 있던 지점을 양손 목표로 삼아 점프 공격을 시작하고, 착지 시 그 플레이어의 카메라를 흔든다.
+	bool StartJumpAttack(APlayerController* ViewingPlayer);
+
 	// 모든 부위의 현재 도형(반크기 + 구체 반지름)을 감싸는 월드 AABB. 구체가 없으면 유효하지 않은 상자를 반환한다.
 	// 피해 구간을 연 투사체가 보스를 벗어났는지 판단할 때 쓴다. 구체를 하나씩 보지 않으므로 부위 수만큼만 계산한다.
 	FBox GetSwarmBounds() const;
@@ -131,6 +137,9 @@ private:
 	friend class FSwarmNeighborTransferTest;
 	friend class FSwarmAutoRebalanceTest;
 	friend class FSwarmJointPoseTest;
+	friend class FSwarmLandingPoseTest;
+	friend class FSwarmLandingTargetTest;
+	friend class FSwarmFacingTest;
 
 	struct FRebalancePlacement
 	{
@@ -154,6 +163,14 @@ private:
 	void SyncPartInstances(const USwarmFormDefinition& Definition);
 	void ApplyPartPlacement(bool bPreserveParticleWorldPositions);
 	void CalculatePartPlacement(FRebalancePlacement& Placement) const;
+	void CalculatePartRelativeTransforms(FRebalancePlacement& Placement, const FSwarmJumpAttackPose* PoseOverride = nullptr) const;
+	FTransform CalculatePartWorldTransform(ESwarmPartId PartId, const FTransform& RootWorld, FRebalancePlacement& Placement) const;
+	bool CalculateJumpLandingLocation(const FVector& TargetLocation, const FRotator& LandingRotation, FVector& OutLandingLocation) const;
+	void ApplyLandingPosePreview();
+	bool HasJumpAttackParts() const;
+	void ApplyJumpAttackPose(const FSwarmJumpAttackPose& Pose);
+	void ApplyAnimationFrame(const FSwarmJumpAttackFrame& Frame);
+	void UpdateFacingTarget(float DeltaTime);
 	int32 ApplyPartTransforms(const FRebalancePlacement& Placement, bool bDeferBodyTransforms);
 	bool PrepareRebalanceParticles(FRebalancePlacement& Placement, const TMap<int32, ESwarmPartId>& Destinations) const;
 	bool RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts,
@@ -187,6 +204,21 @@ private:
 	UPROPERTY(EditAnywhere, Category="Swarm|Generation", meta=(ClampMin="0.05", ClampMax="0.7"))
 	float PackingCoefficient = 0.5f;
 
+	// 대기 중 첫 번째 플레이어를 향해 돌 수 있는 최대 수평 회전 속도(도/초).
+	UPROPERTY(EditAnywhere, Category="Swarm|Movement", meta=(ClampMin="0"))
+	float FacingYawSpeed = 120.0f;
+
+	// Play에서 초기 생성 직후 Actor를 이동시키지 않고 점프 공격의 착지 자세를 적용한다.
+	UPROPERTY(EditInstanceOnly, Category="Swarm|Landing Preview")
+	bool bPreviewLandingPose = false;
+
+	UPROPERTY(VisibleAnywhere, Category="Swarm|Jump Attack")
+	TObjectPtr<USwarmBossAnimationComponent> AnimationComponent;
+	TWeakObjectPtr<APlayerController> JumpAttackViewer;
+
+	// 현재 적용 중인 고관절 기준 몸통 숙임 각도. 생성 시 초기화하고, 재분배 시 새 부위 크기로 다시 적용한다.
+	float TorsoLeanDegrees = 0.0f;
+
 	// 구체를 잃으면(RemoveInstance 성공) 다음 Tick에 RebalancePartsFromDefinition()을 자동으로 호출한다.
 	// 피해 구간이 열려 있으면 모두 닫힐 때까지 미룬다. 끄면 T 입력 등으로 직접 호출할 때만 재분배한다.
 	UPROPERTY(EditAnywhere, Category="Swarm|Rebalance")
@@ -208,6 +240,9 @@ private:
 	// 손실 후 아직 재분배하지 않았으면 true. 열린 피해 구간 수가 0이 된 뒤 Tick에서 처리하고 지운다.
 	bool bRebalancePending = false;
 	int32 OpenDamageWindowCount = 0;
+
+	// 배정이나 재분배로 아직 목표 로컬 좌표에 도착하지 않은 구체의 이동을 다음 Tick에서 갱신한다.
+	bool bHasPendingParticleMovement = false;
 
 	FSwarmParticleStore ParticleStore;
 

@@ -13,6 +13,7 @@
 #include "Algo/Reverse.h"
 #include "UObject/UnrealType.h"
 #include <limits>
+#include "Boss/SwarmBossAnimationComponent.h"
 #include "Boss/SwarmBossManager.h"
 #include "Boss/SwarmFormDefinition.h"
 #include "Boss/SwarmTransferPlanner.h"
@@ -22,6 +23,8 @@
 #include "SwarmShapePreview.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/World.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/PlayerController.h"
 #include "Engine/StaticMesh.h"
 
 namespace
@@ -2627,7 +2630,7 @@ namespace
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmJointPoseTest, "SwarmBoss.Stage3.JointPose",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// 관절 피벗과 부위 자세를 검증한다. 피벗 고정, 회전 방향(키 1·3), 축 혼합 쿼터니언 합성, 손자 부위·구체 연동,
+// 관절 피벗과 부위 자세를 검증한다. 피벗 고정, 회전 방향, 축 혼합 쿼터니언 합성, 손자 부위·구체 연동,
 // 기본 회전이 있는 부위, 회전된 Manager, 실제 재분배 뒤 자세 유지와 이동 완료, 자세와 무관한 바닥 높이,
 // 이동 중 회전, 잘못된 입력 거부, 재생성 시 초기화.
 bool FSwarmJointPoseTest::RunTest(const FString& Parameters)
@@ -2667,7 +2670,7 @@ bool FSwarmJointPoseTest::RunTest(const FString& Parameters)
 
 	TestTrue(TEXT("Initial pose is identity"), Boss->GetPartPose(ESwarmPartId::RightArm).Equals(FQuat::Identity));
 
-	// 1) 키 1(앞 축 +15도)은 팔 끝을 바깥(+Y)·위로 보낸다. 피벗은 그대로이고 손·구체는 피벗을 중심으로 같이 돈다.
+	// 1) 앞 축 +15도 회전은 팔 끝을 바깥(+Y)·위로 보낸다. 피벗은 그대로이고 손·구체는 피벗을 중심으로 같이 돈다.
 	const FVector ArmPivot = PivotWorld(*Boss, ESwarmPartId::RightArm, ArmPart.Definition, ArmPart.HalfExtents);
 	const FVector ArmCenterBefore = Arm->GetComponentLocation();
 	const FVector HandCenterBefore = Hand->GetComponentLocation();
@@ -2682,8 +2685,8 @@ bool FSwarmJointPoseTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Side delta applies"), Boss->AddPartPoseDelta(ESwarmPartId::RightArm, SideDelta));
 	TestTrue(TEXT("Shoulder pivot stays fixed"),
 		PivotWorld(*Boss, ESwarmPartId::RightArm, ArmPart.Definition, ArmPart.HalfExtents).Equals(ArmPivot, Tolerance));
-	TestTrue(TEXT("Key 1 moves the arm outward (+Y)"), Arm->GetComponentLocation().Y > ArmCenterBefore.Y + 1.0);
-	TestTrue(TEXT("Key 1 raises the arm"), Arm->GetComponentLocation().Z > ArmCenterBefore.Z + 1.0);
+	TestTrue(TEXT("Side rotation moves the arm outward (+Y)"), Arm->GetComponentLocation().Y > ArmCenterBefore.Y + 1.0);
+	TestTrue(TEXT("Side rotation raises the arm"), Arm->GetComponentLocation().Z > ArmCenterBefore.Z + 1.0);
 
 	// 부모(몸통) 축 기준 회전이므로 월드 회전은 몸통 회전으로 감싼 증분이다.
 	const FQuat TorsoRotation = Torso->GetComponentQuat();
@@ -2695,11 +2698,11 @@ bool FSwarmJointPoseTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Arm rotation is pose times rest rotation"), Arm->GetRelativeRotation().Quaternion().Equals(
 		Boss->GetPartPose(ESwarmPartId::RightArm) * ArmPart.Definition.RelativeRotation.Quaternion(), 1.e-4));
 
-	// 2) 키 3(오른쪽 축 -15도)은 기본 자세에서 팔 끝을 앞(+X)으로 보낸다.
+	// 2) 오른쪽 축 -15도 회전은 기본 자세에서 팔 끝을 앞(+X)으로 보낸다.
 	TestTrue(TEXT("Reset to rest"), Boss->SetPartPose(ESwarmPartId::RightArm, FRotator::ZeroRotator));
 	TestTrue(TEXT("Rest pose restores the arm"), Arm->GetComponentLocation().Equals(ArmCenterBefore, Tolerance));
 	TestTrue(TEXT("Forward delta applies"), Boss->AddPartPoseDelta(ESwarmPartId::RightArm, ForwardDelta));
-	TestTrue(TEXT("Key 3 moves the arm forward (+X)"), Arm->GetComponentLocation().X > ArmCenterBefore.X + 1.0);
+	TestTrue(TEXT("Forward rotation moves the arm forward (+X)"), Arm->GetComponentLocation().X > ArmCenterBefore.X + 1.0);
 
 	// 3) 축 혼합 1 -> 3 -> 1은 부모 축 기준 쿼터니언 합성(뒤 증분을 앞에서 곱함)과 같아야 한다.
 	Boss->SetPartPose(ESwarmPartId::RightArm, FRotator::ZeroRotator);
@@ -2766,7 +2769,7 @@ bool FSwarmJointPoseTest::RunTest(const FString& Parameters)
 
 	TestTrue(TEXT("All particles reach their local targets under the posed transform"), bAllArrived);
 
-	// 8) 회전된 Manager에서도 키 1은 월드 Y가 아니라 몸통 로컬 오른쪽(+Y)으로 팔을 보낸다.
+	// 8) 회전된 Manager에서도 옆 회전은 몸통 로컬 오른쪽(+Y)으로 팔을 보낸다.
 	ASwarmBossManager* Turned = World->SpawnActor<ASwarmBossManager>(FVector(5000.0, 0.0, 0.0), FRotator(0.0, 90.0, 0.0));
 
 	if (TestNotNull(TEXT("Turned manager"), Turned))
@@ -2781,8 +2784,8 @@ bool FSwarmJointPoseTest::RunTest(const FString& Parameters)
 			const FVector Before = TurnedArm->GetComponentLocation();
 			Turned->AddPartPoseDelta(ESwarmPartId::RightArm, SideDelta);
 			const FVector Moved = TurnedArm->GetComponentLocation() - Before;
-			TestTrue(TEXT("Turned key 1 follows the torso right axis"), FVector::DotProduct(Moved, TorsoRight) > 1.0);
-			TestTrue(TEXT("Turned key 1 is not along world Y"), FMath::Abs(Moved.Y) < FMath::Abs(FVector::DotProduct(Moved, TorsoRight)));
+			TestTrue(TEXT("Side rotation follows the turned torso right axis"), FVector::DotProduct(Moved, TorsoRight) > 1.0);
+			TestTrue(TEXT("Side rotation differs from world Y"), FMath::Abs(Moved.Y) < FMath::Abs(FVector::DotProduct(Moved, TorsoRight)));
 		}
 	}
 
@@ -2795,6 +2798,363 @@ bool FSwarmJointPoseTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Regenerated arm uses its rest rotation"),
 		RegeneratedArm.Instances->GetRelativeRotation().Quaternion().Equals(
 			RegeneratedArm.Definition.RelativeRotation.Quaternion(), 1.e-4));
+
+	World->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmLandingPoseTest, "SwarmBoss.Stage3.LandingPose",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// 양쪽 다리와 발이 있는 거인에 착지 자세를 적용한다. Actor와 하체의 월드 변환, 구체 로컬 좌표는 유지되고
+// 상체와 양팔의 자세는 바뀌는지 확인한다. 공격 시작 때의 플레이어 위치 고정, 착지와 복귀, 공중 재분배와 방향 추적 재개도 검증한다.
+bool FSwarmLandingPoseTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient world"), World))
+	{
+		return false;
+	}
+
+	ASwarmBossManager* Boss = World->SpawnActor<ASwarmBossManager>(FVector(10.0, 20.0, 30.0), FRotator(0.0, 35.0, 0.0));
+	if (!TestNotNull(TEXT("Manager"), Boss))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	USwarmFormDefinition* Definition = CreateArmPoseDefinition(FRotator::ZeroRotator);
+	Definition->Parts[0].RelativeRotation = FRotator(0.0, 12.0, 0.0);
+	FSwarmPartDefinition LeftArm = Definition->Parts[1];
+	LeftArm.PartId = ESwarmPartId::LeftArm;
+	LeftArm.ParentAnchor.Y *= -1.0;
+	LeftArm.ChildAnchor.Y *= -1.0;
+	Definition->Parts.Add(LeftArm);
+	FSwarmPartDefinition LeftHand = Definition->Parts[2];
+	LeftHand.PartId = ESwarmPartId::LeftHand;
+	LeftHand.ParentPartId = ESwarmPartId::LeftArm;
+	Definition->Parts.Add(LeftHand);
+
+	const ESwarmPartId Legs[] = {ESwarmPartId::LeftLeg, ESwarmPartId::RightLeg};
+	const ESwarmPartId Feet[] = {ESwarmPartId::LeftFoot, ESwarmPartId::RightFoot};
+	for (int32 Side = 0; Side < UE_ARRAY_COUNT(Legs); ++Side)
+	{
+		FSwarmPartDefinition& Leg = Definition->Parts.AddDefaulted_GetRef();
+		Leg.PartId = Legs[Side];
+		Leg.ParentPartId = ESwarmPartId::Torso;
+		Leg.BoxHalfExtentsRatio = FVector(0.45, 0.45, 1.0);
+		Leg.ParentAnchor = FVector(0.0, Side == 0 ? -0.5 : 0.5, -1.0);
+		Leg.ChildAnchor = FVector(0.0, 0.0, 1.0);
+
+		FSwarmPartDefinition& Foot = Definition->Parts.AddDefaulted_GetRef();
+		Foot.PartId = Feet[Side];
+		Foot.ParentPartId = Legs[Side];
+		Foot.ParentAnchor = FVector(0.0, 0.0, -1.0);
+		Foot.ChildAnchor = FVector(0.0, 0.0, 1.0);
+	}
+
+	Boss->SetFormDefinition(Definition);
+	if (!TestTrue(TEXT("Generate"), Boss->GenerateInitialParts()))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	const FTransform ActorBefore = Boss->GetActorTransform();
+	const UInstancedStaticMeshComponent* Torso = Boss->GetPartInstances(ESwarmPartId::Torso);
+	const FTransform TorsoBefore = Torso->GetComponentTransform();
+	const FTransform LeftFootBefore = Boss->GetPartInstances(ESwarmPartId::LeftFoot)->GetComponentTransform();
+	const FTransform RightFootBefore = Boss->GetPartInstances(ESwarmPartId::RightFoot)->GetComponentTransform();
+	const TArray<FSwarmParticle> ParticlesBefore = Boss->GetParticles();
+	const double Tolerance = 1.e-3;
+	USwarmBossAnimationComponent* Playback = Boss->AnimationComponent;
+	const float TakeoffTime = Playback->Anticipation.DurationFromPrevious;
+	const float FlightDuration = Playback->ArmsForward.DurationFromPrevious + Playback->ArmsOverhead.DurationFromPrevious
+		+ Playback->Landing.DurationFromPrevious;
+	const float RecoveryTime = Playback->LandingHoldDuration + Playback->RecoveryDuration + 0.01f;
+
+	Boss->ApplyLandingPosePreview();
+	const FTransform LandingTorso = Torso->GetComponentTransform();
+	TestTrue(TEXT("Actor stays in place"), Boss->GetActorTransform().Equals(ActorBefore, Tolerance));
+	TestTrue(TEXT("Torso center moves about the hips"), LandingTorso.GetLocation().X > TorsoBefore.GetLocation().X);
+	TestTrue(TEXT("Upper torso points forward"), FVector::DotProduct(
+		Torso->GetUpVector() - TorsoBefore.GetUnitAxis(EAxis::Z), TorsoBefore.GetUnitAxis(EAxis::X)) > 0.0);
+	TestTrue(TEXT("Left foot keeps its world transform"),
+		Boss->GetPartInstances(ESwarmPartId::LeftFoot)->GetComponentTransform().Equals(LeftFootBefore, Tolerance));
+	TestTrue(TEXT("Right foot keeps its world transform"),
+		Boss->GetPartInstances(ESwarmPartId::RightFoot)->GetComponentTransform().Equals(RightFootBefore, Tolerance));
+	TestTrue(TEXT("Left arm receives the landing pose"),
+		Boss->GetPartPose(ESwarmPartId::LeftArm).Equals(Boss->AnimationComponent->GetLandingPose().LeftArmRotation.Quaternion()));
+	TestTrue(TEXT("Right arm receives the landing pose"),
+		Boss->GetPartPose(ESwarmPartId::RightArm).Equals(Boss->AnimationComponent->GetLandingPose().RightArmRotation.Quaternion()));
+	for (int32 ParticleId = 0; ParticleId < ParticlesBefore.Num(); ++ParticleId)
+	{
+		TestTrue(TEXT("Particle local position stays fixed"), Boss->GetParticles()[ParticleId].LocalPosition.Equals(
+			ParticlesBefore[ParticleId].LocalPosition, Tolerance));
+	}
+
+	Boss->ApplyPartPlacement(/*bPreserveParticleWorldPositions=*/false);
+	TestTrue(TEXT("Recalculating placement retains the landing pose"), Torso->GetComponentTransform().Equals(LandingTorso, Tolerance));
+	TestTrue(TEXT("Regenerate"), Boss->GenerateInitialParts());
+	TestTrue(TEXT("Regenerating clears torso lean"),
+		Boss->GetPartInstances(ESwarmPartId::Torso)->GetComponentTransform().Equals(TorsoBefore, Tolerance));
+
+	const FRotator AttackRotation(0.0, 70.0, 0.0);
+	const FVector TargetAtRequest = ActorBefore.GetLocation() + AttackRotation.Vector() * 700.0 + FVector(0.0, 0.0, 100.0);
+	APlayerController* Player = World->SpawnActor<APlayerController>();
+	ACharacter* Target = World->SpawnActor<ACharacter>(TargetAtRequest, FRotator::ZeroRotator);
+	if (!TestNotNull(TEXT("Player controller"), Player) || !TestNotNull(TEXT("Target pawn"), Target))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	TestFalse(TEXT("Reject an attack without a possessed pawn"), Boss->StartJumpAttack(Player));
+	Player->Possess(Target);
+	Target->SetActorLocation(ActorBefore.GetLocation() + AttackRotation.Vector());
+	TestFalse(TEXT("Reject a target too close to jump forward"), Boss->StartJumpAttack(Player));
+	Target->SetActorLocation(TargetAtRequest);
+	if (!TestTrue(TEXT("Start jump attack at the player"), Boss->StartJumpAttack(Player)))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	Boss->Tick(TakeoffTime * 0.5f);
+	TestTrue(TEXT("Anticipation keeps the Actor on the ground"), Boss->GetActorLocation().Equals(ActorBefore.GetLocation(), Tolerance));
+	TestTrue(TEXT("Tick remains enabled during the attack"), Boss->IsActorTickEnabled());
+	Target->SetActorLocation(TargetAtRequest + FVector(-300.0, 450.0, 0.0));
+	TestFalse(TEXT("Reject restarting the attack at a moving target"), Boss->StartJumpAttack(Player));
+	Boss->Tick((TakeoffTime + FlightDuration) * 0.5f);
+	TestTrue(TEXT("Jump keeps the initial attack direction"), Boss->GetActorQuat().Equals(AttackRotation.Quaternion(), Tolerance));
+	TestEqual(TEXT("Actor reaches the configured jump height"), Boss->GetActorLocation().Z - ActorBefore.GetLocation().Z,
+		static_cast<double>(Playback->JumpHeight), Tolerance);
+	TestTrue(TEXT("Torso leans back while the arms rise"), Boss->TorsoLeanDegrees < 0.0f);
+	const FQuat AirborneTorsoRotation = Torso->GetComponentQuat();
+	UInstancedStaticMeshComponent* RightArm = Boss->GetPartInstances(ESwarmPartId::RightArm);
+	const FQuat AirborneArmRotation = RightArm->GetComponentQuat();
+	Boss->Tick(FlightDuration);
+	const FVector LandingLocation = Boss->GetActorLocation();
+	const FVector HandsCenter = (Boss->GetPartInstances(ESwarmPartId::LeftHand)->GetComponentLocation()
+		+ Boss->GetPartInstances(ESwarmPartId::RightHand)->GetComponentLocation()) * 0.5;
+	TestTrue(TEXT("Hands land over the player's original position"), FVector::Dist2D(HandsCenter, TargetAtRequest) <= Tolerance);
+	TestEqual(TEXT("Actor returns to its original ground height"), LandingLocation.Z, ActorBefore.GetLocation().Z, Tolerance);
+	TestEqual(TEXT("A large Tick still applies the landing key"), static_cast<double>(Boss->TorsoLeanDegrees),
+		FRotator::NormalizeAxis(Playback->GetLandingPose().TorsoLeanDegrees), Tolerance);
+	Boss->Tick(RecoveryTime);
+	TestTrue(TEXT("Recovery does not move the Actor back"), Boss->GetActorLocation().Equals(LandingLocation, Tolerance));
+	TestTrue(TEXT("Recovery restores the basic arm pose"), Boss->GetPartPose(ESwarmPartId::LeftArm).IsIdentity());
+	TestEqual(TEXT("Recovery clears the torso lean"), Boss->TorsoLeanDegrees, 0.0f);
+	TestFalse(TEXT("Tick stops after recovery"), Boss->IsActorTickEnabled());
+
+	// 같은 공중 프레임에 구체 손실과 재분배를 겹쳐, 피해 없는 첫 재생과 몸통·팔의 회전을 비교한다.
+	World->AddController(Player);
+	Boss->DispatchBeginPlay();
+	Target->SetActorLocation(LandingLocation + AttackRotation.Vector() * 700.0);
+	Boss->ReconstructionDuration = FlightDuration * 2.0f + RecoveryTime + 1.0f;
+	if (!TestTrue(TEXT("Start jump for airborne rebalance"), Boss->StartJumpAttack(Player)))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+	Boss->Tick(TakeoffTime);
+	Boss->Tick(FlightDuration * 0.25f);
+	Target->SetActorLocation(LandingLocation + FVector(0.0, -700.0, 0.0));
+	TestTrue(TEXT("Damage happens above the ground"), Boss->GetActorLocation().Z > LandingLocation.Z);
+	Boss->BeginDamageWindow();
+	const int32 CountBeforeHit = Boss->GetActiveParticleCount();
+	for (int32 HitIndex = 0; HitIndex < 4; ++HitIndex)
+	{
+		TestTrue(TEXT("Hit removes an arm particle"), Boss->RemoveInstance(RightArm, 0));
+	}
+	const int32 ArmCountAfterHit = RightArm->GetInstanceCount();
+	Boss->EndDamageWindow();
+	TestTrue(TEXT("Airborne damage queues redistribution"), Boss->IsRebalancePending());
+	Boss->Tick(FlightDuration * 0.25f);
+	TestFalse(TEXT("Airborne Tick consumes the queued redistribution"), Boss->IsRebalancePending());
+	TestTrue(TEXT("Redistribution replenishes the damaged arm"), RightArm->GetInstanceCount() > ArmCountAfterHit);
+	TestEqual(TEXT("Redistribution preserves the surviving count"), Boss->GetActiveParticleCount(), CountBeforeHit - 4);
+	TestTrue(TEXT("Redistribution preserves the current frame's torso rotation"), Torso->GetComponentQuat().Equals(AirborneTorsoRotation, Tolerance));
+	TestTrue(TEXT("Redistribution preserves the current frame's arm rotation"), RightArm->GetComponentQuat().Equals(AirborneArmRotation, Tolerance));
+	TestTrue(TEXT("Jump continues after redistribution"), Playback->IsPlaying());
+
+	Boss->Tick(FlightDuration);
+	Boss->Tick(RecoveryTime);
+	TestFalse(TEXT("Jump attack ends independently of reconstruction"), Playback->IsPlaying());
+	TestTrue(TEXT("Particle reconstruction remains pending after the attack"), Boss->bHasPendingParticleMovement);
+	TestTrue(TEXT("Facing remains fixed through recovery"), Boss->GetActorQuat().Equals(AttackRotation.Quaternion(), Tolerance));
+	Boss->Tick(0.1f);
+	TestFalse(TEXT("Boss resumes facing the player after recovery"), Boss->GetActorQuat().Equals(AttackRotation.Quaternion(), Tolerance));
+	Boss->Tick(Boss->ReconstructionDuration);
+	TestFalse(TEXT("Particle movement stops when reconstruction finishes"), Boss->bHasPendingParticleMovement);
+	TestTrue(TEXT("Idle facing still uses Tick after reconstruction"), Boss->IsActorTickEnabled());
+
+	TestTrue(TEXT("Start isolated jump for landing event"), Playback->StartJumpAttack(LandingLocation,
+		LandingLocation + FVector(250.0, 0.0, 0.0), FSwarmJumpAttackPose{}));
+	TestTrue(TEXT("Landing is reported as the flight threshold is crossed"),
+		Playback->AdvanceJumpAttack(TakeoffTime + FlightDuration + 0.01f).bJustLanded);
+	TestFalse(TEXT("Landing hold does not emit another event"), Playback->AdvanceJumpAttack(0.1f).bJustLanded);
+	TestFalse(TEXT("Recovery does not emit another event"), Playback->AdvanceJumpAttack(RecoveryTime).bJustLanded);
+
+	World->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmLandingTargetTest, "SwarmBoss.Stage3.LandingTarget",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// 양손의 수평 중점을 목표에 맞추는 Actor 착지점을 예측한다. 계산이 현재 Actor와 손 ISM을 변경하지 않는지 확인한 뒤,
+// 예측 위치에 실제 착지 자세를 적용해 결과를 대조한다. 착지 방향과 부위 크기가 바뀌는 경우도 검증한다.
+bool FSwarmLandingTargetTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient world"), World))
+	{
+		return false;
+	}
+
+	ASwarmBossManager* Boss = World->SpawnActor<ASwarmBossManager>();
+	if (!TestNotNull(TEXT("Manager"), Boss))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	USwarmFormDefinition* Definition = CreateArmPoseDefinition(FRotator(0.0, 10.0, 0.0));
+	FSwarmPartDefinition LeftArm = Definition->Parts[1];
+	LeftArm.PartId = ESwarmPartId::LeftArm;
+	LeftArm.ParentAnchor.Y *= -1.0;
+	LeftArm.ChildAnchor.Y *= -1.0;
+	LeftArm.BoxHalfExtentsRatio.Z = 1.3;
+	Definition->Parts.Add(LeftArm);
+
+	FSwarmPartDefinition LeftHand = Definition->Parts[2];
+	LeftHand.PartId = ESwarmPartId::LeftHand;
+	LeftHand.ParentPartId = ESwarmPartId::LeftArm;
+	Definition->Parts.Add(LeftHand);
+
+	const ESwarmPartId Legs[] = {ESwarmPartId::LeftLeg, ESwarmPartId::RightLeg};
+	for (int32 Side = 0; Side < UE_ARRAY_COUNT(Legs); ++Side)
+	{
+		FSwarmPartDefinition& Leg = Definition->Parts.AddDefaulted_GetRef();
+		Leg.PartId = Legs[Side];
+		Leg.ParentPartId = ESwarmPartId::Torso;
+		Leg.ParentAnchor = FVector(0.0, Side == 0 ? -0.5 : 0.5, -1.0);
+		Leg.ChildAnchor = FVector(0.0, 0.0, 1.0);
+	}
+
+	Boss->SetFormDefinition(Definition);
+	const FVector StartLocation(15.0, -40.0, 30.0);
+	const FVector TargetLocation(700.0, -350.0, 110.0);
+	const int32 ParticleCounts[] = {90, 90, 320};
+	const double LandingYaws[] = {35.0, -75.0, 35.0};
+	const double Tolerance = 1.e-3;
+	FVector FirstLandingLocation = FVector::ZeroVector;
+	for (int32 Case = 0; Case < UE_ARRAY_COUNT(ParticleCounts); ++Case)
+	{
+		Boss->SetActorLocationAndRotation(StartLocation, FRotator(0.0, 10.0, 0.0));
+		Boss->InitialParticleCount = ParticleCounts[Case];
+		if (!TestTrue(TEXT("Generate parts for landing target"), Boss->GenerateInitialParts()))
+		{
+			World->DestroyWorld(false);
+			return false;
+		}
+
+		const UInstancedStaticMeshComponent* Left = Boss->GetPartInstances(ESwarmPartId::LeftHand);
+		const UInstancedStaticMeshComponent* Right = Boss->GetPartInstances(ESwarmPartId::RightHand);
+		const FTransform ActorBefore = Boss->GetActorTransform();
+		const FTransform HandBefore = Left->GetComponentTransform();
+		const FRotator LandingRotation(0.0, LandingYaws[Case], 0.0);
+		FVector LandingLocation = FVector::ZeroVector;
+		if (!TestTrue(TEXT("Predict Actor landing point"),
+			Boss->CalculateJumpLandingLocation(TargetLocation, LandingRotation, LandingLocation)))
+		{
+			World->DestroyWorld(false);
+			return false;
+		}
+
+		TestTrue(TEXT("Prediction leaves the Actor transform untouched"), Boss->GetActorTransform().Equals(ActorBefore, Tolerance));
+		TestTrue(TEXT("Prediction leaves the current hand transform untouched"), Left->GetComponentTransform().Equals(HandBefore, Tolerance));
+		TestEqual(TEXT("Landing keeps the Actor's original Z on flat ground"), LandingLocation.Z, StartLocation.Z, Tolerance);
+
+		Boss->SetActorLocationAndRotation(LandingLocation, LandingRotation);
+		Boss->ApplyLandingPosePreview();
+		const FVector HandsCenter = (Left->GetComponentLocation() + Right->GetComponentLocation()) * 0.5;
+		TestTrue(TEXT("Applied pose puts the hand midpoint over the target"), FVector::Dist2D(HandsCenter, TargetLocation) <= Tolerance);
+
+		if (Case == 0)
+		{
+			FirstLandingLocation = LandingLocation;
+		}
+		else if (Case == 2)
+		{
+			TestTrue(TEXT("Resizing the parts changes the landing offset"), FVector::Dist2D(LandingLocation, FirstLandingLocation) > 1.0);
+		}
+	}
+
+	World->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmFacingTest, "SwarmBoss.Stage3.FacingTarget",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// Play를 시작한 보스가 첫 플레이어 쪽으로 제한 속도로 돌고, 구체 이동이 없는 대기 상태에서도 Tick이 켜지는지 확인한다.
+// 대기 중 실제 구체를 제거한 뒤 재분배와 로컬 이동이 완료되고 다시 방향 추적만 남는지 검증한다.
+bool FSwarmFacingTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient world"), World))
+	{
+		return false;
+	}
+
+	ASwarmBossManager* Boss = World->SpawnActor<ASwarmBossManager>();
+	APlayerController* Player = World->SpawnActor<APlayerController>();
+	ACharacter* Target = World->SpawnActor<ACharacter>(FVector(0.0, 500.0, 200.0), FRotator::ZeroRotator);
+	if (!TestNotNull(TEXT("Manager"), Boss) || !TestNotNull(TEXT("Player controller"), Player)
+		|| !TestNotNull(TEXT("Target pawn"), Target))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	Boss->SetFormDefinition(CreateArmPoseDefinition(FRotator::ZeroRotator));
+	Boss->DispatchBeginPlay();
+	// 임시 월드는 일반 게임 시작 절차를 거치지 않아 테스트 컨트롤러를 직접 등록한다.
+	World->AddController(Player);
+	Player->Possess(Target);
+	TestTrue(TEXT("World resolves the player controller"), World->GetFirstPlayerController() == Player);
+	TestTrue(TEXT("Player possesses the target pawn"), Player->GetPawn() == Target);
+	UInstancedStaticMeshComponent* RightArm = Boss->GetPartInstances(ESwarmPartId::RightArm);
+	if (!TestNotNull(TEXT("Generated arm"), RightArm))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	const double Tolerance = 1.e-3;
+	TestTrue(TEXT("Play keeps Tick on when waiting for a player direction"), Boss->IsActorTickEnabled());
+	TestFalse(TEXT("Initial placement leaves no particle movement pending"), Boss->bHasPendingParticleMovement);
+	Boss->Tick(0.25f);
+	TestEqual(TEXT("Yaw turns at the configured rate"), Boss->GetActorRotation().Yaw, 0.25 * Boss->FacingYawSpeed, Tolerance);
+	TestEqual(TEXT("Looking at an elevated player keeps the boss upright"), Boss->GetActorRotation().Pitch, 0.0, Tolerance);
+	Boss->Tick(1.0f);
+	TestEqual(TEXT("Idle tracking stops turning at the target direction"), Boss->GetActorRotation().Yaw, 90.0, Tolerance);
+	TestFalse(TEXT("Turning alone leaves no particle movement pending"), Boss->bHasPendingParticleMovement);
+
+	for (int32 HitIndex = 0; HitIndex < 4; ++HitIndex)
+	{
+		TestTrue(TEXT("Remove arm particle while tracking"), Boss->RemoveInstance(RightArm, 0));
+	}
+
+	const int32 ArmCountAfterHit = RightArm->GetInstanceCount();
+	Boss->Tick(0.1f);
+	TestTrue(TEXT("Idle tracking still permits redistribution"), RightArm->GetInstanceCount() > ArmCountAfterHit);
+	TestTrue(TEXT("Redistribution starts particle movement"), Boss->bHasPendingParticleMovement);
+	Boss->Tick(Boss->ReconstructionDuration);
+	TestFalse(TEXT("Particle movement is no longer pending after arrival"), Boss->bHasPendingParticleMovement);
+	TestTrue(TEXT("Tick remains active for facing after reconstruction"), Boss->IsActorTickEnabled());
 
 	World->DestroyWorld(false);
 	return true;

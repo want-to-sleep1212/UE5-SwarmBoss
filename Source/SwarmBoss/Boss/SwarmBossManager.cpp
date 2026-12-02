@@ -1,9 +1,14 @@
 #include "SwarmBossManager.h"
+#include "SwarmBossAnimationComponent.h"
+#include "SwarmBossCameraManager.h"
 #include "SwarmPartInstances.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "GameFramework/Pawn.h"
+#include "GameFramework/PlayerController.h"
 #include "Boss/SwarmFormDefinition.h"
 #include "Boss/SwarmTransferPlanner.h"
 #include "Swarm/SwarmShapeSampler.h"
@@ -210,7 +215,7 @@ namespace
 	}
 }
 
-// 부위 ISM을 붙일 루트 컴포넌트와 구체 메시를 준비하고, 이동 목표가 있을 때만 Actor Tick을 사용하도록 설정한다.
+// 부위 ISM을 붙일 루트와 구체 메시, 점프 공격 재생 컴포넌트를 준비한다. 방향 추적 Tick은 Play 시작 후 켠다.
 // 부위별 ISM은 생성자에서 만들지 않고 GenerateInitialParts()가 FormDefinition의 부위 목록에 맞춰 만든다.
 ASwarmBossManager::ASwarmBossManager()
 {
@@ -219,6 +224,7 @@ ASwarmBossManager::ASwarmBossManager()
 
 	USceneComponent* BossRoot = CreateDefaultSubobject<USceneComponent>(TEXT("BossRoot"));
 	SetRootComponent(BossRoot);
+	AnimationComponent = CreateDefaultSubobject<USwarmBossAnimationComponent>(TEXT("SwarmAnimation"));
 
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Sphere(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
 
@@ -326,9 +332,10 @@ void ASwarmBossManager::SyncPartInstances(const USwarmFormDefinition& Definition
 	}
 }
 
-// 기록한 새 반크기 또는 현재 반크기로 부위별 상대 Transform과 최종 월드 Transform을 계산한다.
-// 바닥 높이는 자세를 뺀 기본 도형으로 구한다. 계산 중에는 실제 ISM과 부위 상태를 바꾸지 않는다.
-void ASwarmBossManager::CalculatePartPlacement(FRebalancePlacement& Placement) const
+// 기록한 새 반크기 또는 현재 반크기로 각 부위의 부모 기준 Transform을 계산해 Placement에 기록한다.
+// 기본 도형으로 바닥 높이를 구하고 몸통 숙임과 다리 역회전을 적용한다. PoseOverride가 있으면 몸통과 양팔에 그 자세를 사용한다.
+// ISM과 저장된 부위 자세는 바꾸지 않는다.
+void ASwarmBossManager::CalculatePartRelativeTransforms(FRebalancePlacement& Placement, const FSwarmJumpAttackPose* PoseOverride) const
 {
 	const auto GetHalfExtents = [&Placement](const FSwarmPart& Part)
 	{
@@ -336,7 +343,10 @@ void ASwarmBossManager::CalculatePartPlacement(FRebalancePlacement& Placement) c
 		return NewHalfExtents ? *NewHalfExtents : Part.HalfExtents;
 	};
 
-	const auto ComputeRelative = [this, &GetHalfExtents](const FSwarmPart& Part, bool bWithPose)
+	FQuat TorsoLean = FQuat::Identity;
+	FVector HipCenter = FVector::ZeroVector;
+	const float LeanDegrees = PoseOverride ? FRotator::NormalizeAxis(PoseOverride->TorsoLeanDegrees) : TorsoLeanDegrees;
+	const auto ComputeRelative = [this, &GetHalfExtents, &TorsoLean, PoseOverride](const FSwarmPart& Part, bool bWithPose)
 	{
 		const FSwarmPartDefinition& Definition = Part.Definition;
 		if (Definition.ParentPartId == ESwarmPartId::None)
@@ -345,10 +355,42 @@ void ASwarmBossManager::CalculatePartPlacement(FRebalancePlacement& Placement) c
 		}
 
 		const FSwarmPart& Parent = Parts.FindChecked(Definition.ParentPartId);
+		FQuat Pose = bWithPose ? Part.Pose : FQuat::Identity;
+
+		if (bWithPose && PoseOverride && Definition.PartId == ESwarmPartId::LeftArm)
+		{
+			Pose = PoseOverride->LeftArmRotation.Quaternion();
+		}
+		else if (bWithPose && PoseOverride && Definition.PartId == ESwarmPartId::RightArm)
+		{
+			Pose = PoseOverride->RightArmRotation.Quaternion();
+		}
+		else if (bWithPose && Definition.ParentPartId == ESwarmPartId::Torso
+			&& (Definition.PartId == ESwarmPartId::LeftLeg || Definition.PartId == ESwarmPartId::RightLeg))
+		{
+			Pose = TorsoLean.Inverse() * Pose;
+		}
+
 		return ComputeChildRelativeTransform(Definition, GetHalfExtents(Part), Part.SamplingSettings.ParticleRadius,
-			Parent.Definition.Shape, GetHalfExtents(Parent), Parent.SamplingSettings.ParticleRadius,
-			bWithPose ? Part.Pose : FQuat::Identity);
+			Parent.Definition.Shape, GetHalfExtents(Parent), Parent.SamplingSettings.ParticleRadius, Pose);
 	};
+
+	if (LeanDegrees != 0.0f)
+	{
+		const FSwarmPart& LeftLeg = Parts.FindChecked(ESwarmPartId::LeftLeg);
+		const FSwarmPart& RightLeg = Parts.FindChecked(ESwarmPartId::RightLeg);
+		const FVector LeftHip = ComputeRelative(LeftLeg, /*bWithPose=*/false).TransformPosition(
+			GetPivotPoint(LeftLeg.Definition, GetHalfExtents(LeftLeg)));
+		const FVector RightHip = ComputeRelative(RightLeg, /*bWithPose=*/false).TransformPosition(
+			GetPivotPoint(RightLeg.Definition, GetHalfExtents(RightLeg)));
+
+		const FVector HipAxis = (RightHip - LeftHip).GetSafeNormal();
+		if (!HipAxis.IsZero())
+		{
+			HipCenter = (LeftHip + RightHip) * 0.5;
+			TorsoLean = FQuat(HipAxis, FMath::DegreesToRadians(LeanDegrees));
+		}
+	}
 
 	TMap<ESwarmPartId, FTransform> RestToRoot;
 	TFunction<FTransform(ESwarmPartId)> GetRestToRoot = [&](ESwarmPartId PartId) -> FTransform
@@ -391,33 +433,90 @@ void ASwarmBossManager::CalculatePartPlacement(FRebalancePlacement& Placement) c
 			Relative.SetLocation(FVector(0.0, 0.0, -LowestZ));
 		}
 
-		Placement.RelativeTransforms.Add(Pair.Key, Relative);
-	}
-
-	TFunction<FTransform(ESwarmPartId)> GetWorldTransform = [&](ESwarmPartId PartId) -> FTransform
-	{
-		if (const FTransform* Cached = Placement.WorldTransforms.Find(PartId))
+		if (Pair.Key == ESwarmPartId::Torso && LeanDegrees != 0.0f)
 		{
-			return *Cached;
+			const FQuat RestRotation = Relative.GetRotation();
+			const FVector HipCorrection = HipCenter - TorsoLean.RotateVector(HipCenter);
+			Relative.AddToTranslation(RestRotation.RotateVector(HipCorrection));
+			Relative.SetRotation(RestRotation * TorsoLean);
 		}
 
-		const ESwarmPartId ParentId = Parts.FindChecked(PartId).Definition.ParentPartId;
-		const FTransform ParentWorld = ParentId == ESwarmPartId::None
-			? GetRootComponent()->GetComponentTransform() : GetWorldTransform(ParentId);
-		const FTransform WorldTransform = Placement.RelativeTransforms.FindChecked(PartId) * ParentWorld;
-		Placement.WorldTransforms.Add(PartId, WorldTransform);
-		return WorldTransform;
-	};
+		Placement.RelativeTransforms.Add(Pair.Key, Relative);
+	}
+}
+
+// Placement에 계산된 PartId의 상대 Transform을 부모 계층을 따라 RootWorld까지 합성한다.
+// 같은 루트를 쓰는 배치에서 다시 쓸 수 있게 계산 결과를 Placement.WorldTransforms에 저장한다.
+FTransform ASwarmBossManager::CalculatePartWorldTransform(ESwarmPartId PartId, const FTransform& RootWorld,
+	FRebalancePlacement& Placement) const
+{
+	if (const FTransform* Cached = Placement.WorldTransforms.Find(PartId))
+	{
+		return *Cached;
+	}
+
+	const ESwarmPartId ParentId = Parts.FindChecked(PartId).Definition.ParentPartId;
+	const FTransform ParentWorld = ParentId == ESwarmPartId::None
+		? RootWorld : CalculatePartWorldTransform(ParentId, RootWorld, Placement);
+	const FTransform WorldTransform = Placement.RelativeTransforms.FindChecked(PartId) * ParentWorld;
+	Placement.WorldTransforms.Add(PartId, WorldTransform);
+	return WorldTransform;
+}
+
+// 현재 자세와 기록한 새 부위 크기로 최종 상대·월드 Transform을 계산한다.
+// 현재 ISM과 비교해 구체의 월드 위치 보정이 필요한 부위와 변경 전 Transform을 Placement에 기록한다.
+void ASwarmBossManager::CalculatePartPlacement(FRebalancePlacement& Placement) const
+{
+	CalculatePartRelativeTransforms(Placement);
+	const FTransform RootWorld = GetRootComponent()->GetComponentTransform();
 
 	for (const TPair<ESwarmPartId, FSwarmPart>& Pair : Parts)
 	{
 		const FTransform& PreviousWorld = Pair.Value.Instances->GetComponentTransform();
 		Placement.PreviousWorldTransforms.Add(Pair.Key, PreviousWorld);
-		if (!GetWorldTransform(Pair.Key).Equals(PreviousWorld, UE_SMALL_NUMBER))
+		if (!CalculatePartWorldTransform(Pair.Key, RootWorld, Placement).Equals(PreviousWorld, UE_SMALL_NUMBER))
 		{
 			Placement.MovedParts.Add(Pair.Key);
 		}
 	}
+}
+
+// 현재 부위 크기와 착지 키로 양손 중심의 수평 중점을 예측한다. LandingRotation으로 착지할 때 그 중점이
+// 월드 TargetLocation의 XY에 오도록 Actor 위치를 OutLandingLocation에 기록한다. 평지 기준으로 Actor의 현재 Z를 유지한다.
+// 필요한 부위나 위치·회전 값이 유효하지 않으면 false를 반환하며 Actor, ISM과 출력값을 변경하지 않는다.
+bool ASwarmBossManager::CalculateJumpLandingLocation(const FVector& TargetLocation, const FRotator& LandingRotation,
+	FVector& OutLandingLocation) const
+{
+	if (TargetLocation.ContainsNaN() || LandingRotation.ContainsNaN() || !HasJumpAttackParts()
+		|| !IsValid(GetPartInstances(ESwarmPartId::LeftHand)) || !IsValid(GetPartInstances(ESwarmPartId::RightHand)))
+	{
+		return false;
+	}
+
+	const FSwarmJumpAttackPose& LandingPose = AnimationComponent->GetLandingPose();
+	if (!FMath::IsFinite(LandingPose.TorsoLeanDegrees) || LandingPose.LeftArmRotation.ContainsNaN()
+		|| LandingPose.RightArmRotation.ContainsNaN())
+	{
+		return false;
+	}
+
+	FRebalancePlacement Placement;
+	CalculatePartRelativeTransforms(Placement, &LandingPose);
+
+	const FTransform RootAtOrigin(LandingRotation, FVector::ZeroVector, GetRootComponent()->GetComponentScale());
+	const FVector LeftHandOffset = CalculatePartWorldTransform(ESwarmPartId::LeftHand, RootAtOrigin, Placement).GetLocation();
+	const FVector RightHandOffset = CalculatePartWorldTransform(ESwarmPartId::RightHand, RootAtOrigin, Placement).GetLocation();
+	const FVector HandsOffset = (LeftHandOffset + RightHandOffset) * 0.5;
+
+	FVector LandingLocation = TargetLocation - HandsOffset;
+	LandingLocation.Z = GetActorLocation().Z;
+	if (LandingLocation.ContainsNaN())
+	{
+		return false;
+	}
+
+	OutLandingLocation = LandingLocation;
+	return true;
 }
 
 // 저장된 도형 크기와 부모 부위 기준 Transform을 각 ISM에 적용한다.
@@ -545,12 +644,141 @@ void ASwarmBossManager::ApplyPartPlacement(bool bPreserveParticleWorldPositions)
 	}
 }
 
-// Play 시작 시 GenerateInitialParts()를 호출해 몸통과 왼팔의 구체를 생성한다.
+// Play 시작 시 보스 루트를 이동 가능하게 하고 형태 데이터의 부위를 생성한다.
+// 미리보기가 켜져 있으면 착지 자세를 적용하며, 생성한 보스는 대기 중 방향 추적을 위해 Tick을 유지한다.
 void ASwarmBossManager::BeginPlay()
 {
 	Super::BeginPlay();
 
-	GenerateInitialParts();
+	GetRootComponent()->SetMobility(EComponentMobility::Movable);
+
+	if (GenerateInitialParts() && bPreviewLandingPose)
+	{
+		ApplyLandingPosePreview();
+	}
+
+	SetActorTickEnabled(!Parts.IsEmpty());
+}
+
+// 점프 공격의 착지 키를 정지 상태에서 적용한다. Actor 위치와 구체 로컬 좌표는 유지한다.
+void ASwarmBossManager::ApplyLandingPosePreview()
+{
+	const FSwarmJumpAttackPose& LandingPose = AnimationComponent->GetLandingPose();
+	if (!HasJumpAttackParts() || !FMath::IsFinite(LandingPose.TorsoLeanDegrees)
+		|| LandingPose.LeftArmRotation.ContainsNaN() || LandingPose.RightArmRotation.ContainsNaN())
+	{
+		UE_LOG(LogSwarmBossManager, Warning, TEXT("Landing preview on %s requires both arms and legs attached to the torso and finite rotation values."), *GetName());
+		return;
+	}
+
+	ApplyJumpAttackPose(LandingPose);
+}
+
+// 점프 공격의 숙임과 팔 회전을 적용할 양팔·양다리가 모두 생성됐고, 몸통 ISM에 직접 달려 있는지 확인한다.
+bool ASwarmBossManager::HasJumpAttackParts() const
+{
+	for (const ESwarmPartId PartId : {ESwarmPartId::LeftLeg, ESwarmPartId::RightLeg,
+		ESwarmPartId::LeftArm, ESwarmPartId::RightArm})
+	{
+		const FSwarmPart* Part = Parts.Find(PartId);
+		if (!Part || Part->Definition.ParentPartId != ESwarmPartId::Torso || !IsValid(Part->Instances))
+		{
+			return false;
+		}
+	}
+
+	return IsValid(GetPartInstances(ESwarmPartId::Torso));
+}
+
+// ViewingPlayer의 Pawn 위치를 한 번 읽고, 그 지점에 양손이 닿는 Actor 착지점과 공격 Yaw를 확정한다.
+// 유효한 목표·부위가 없거나 재생 중이거나 착지점이 목표 반대쪽이면 false를 반환한다.
+bool ASwarmBossManager::StartJumpAttack(APlayerController* ViewingPlayer)
+{
+	const APawn* TargetPawn = IsValid(ViewingPlayer) ? ViewingPlayer->GetPawn() : nullptr;
+	if (AnimationComponent->IsPlaying() || !IsValid(TargetPawn))
+	{
+		return false;
+	}
+
+	const FVector StartLocation = GetActorLocation();
+	const FVector TargetLocation = TargetPawn->GetActorLocation();
+	const FVector TargetDirection = (TargetLocation - StartLocation).GetSafeNormal2D();
+	if (TargetDirection.IsZero())
+	{
+		return false;
+	}
+
+	FRotator LandingRotation = GetActorRotation();
+	LandingRotation.Yaw = TargetDirection.Rotation().Yaw;
+	FVector LandingLocation;
+	if (!CalculateJumpLandingLocation(TargetLocation, LandingRotation, LandingLocation)
+		|| FVector::DotProduct(LandingLocation - StartLocation, TargetDirection) < -UE_KINDA_SMALL_NUMBER)
+	{
+		return false;
+	}
+
+	FSwarmJumpAttackPose CurrentPose;
+	CurrentPose.TorsoLeanDegrees = TorsoLeanDegrees;
+	CurrentPose.LeftArmRotation = GetPartPose(ESwarmPartId::LeftArm).Rotator();
+	CurrentPose.RightArmRotation = GetPartPose(ESwarmPartId::RightArm).Rotator();
+	if (!AnimationComponent->StartJumpAttack(StartLocation, LandingLocation, CurrentPose))
+	{
+		return false;
+	}
+
+	if (!SetActorRotation(LandingRotation))
+	{
+		AnimationComponent->StopJumpAttack();
+		return false;
+	}
+
+	JumpAttackViewer = ViewingPlayer;
+	SetActorTickEnabled(true);
+	return true;
+}
+
+// 몸통 숙임과 양팔의 몸통 로컬 목표 회전을 저장하고, 기존 파츠 배치 계산으로 이번 자세를 한 번 적용한다.
+// 양다리는 배치 계산에서 역회전을 받아 숙임을 상쇄한다. 같은 자세를 유지하는 프레임에는 ISM을 다시 쓰지 않는다.
+void ASwarmBossManager::ApplyJumpAttackPose(const FSwarmJumpAttackPose& Pose)
+{
+	FSwarmPart& LeftArm = Parts.FindChecked(ESwarmPartId::LeftArm);
+	FSwarmPart& RightArm = Parts.FindChecked(ESwarmPartId::RightArm);
+	const float LeanDegrees = FRotator::NormalizeAxis(Pose.TorsoLeanDegrees);
+	const FQuat LeftRotation = Pose.LeftArmRotation.Quaternion();
+	const FQuat RightRotation = Pose.RightArmRotation.Quaternion();
+	if (LeanDegrees == TorsoLeanDegrees && LeftRotation.Equals(LeftArm.Pose, UE_SMALL_NUMBER)
+		&& RightRotation.Equals(RightArm.Pose, UE_SMALL_NUMBER))
+	{
+		return;
+	}
+
+	TorsoLeanDegrees = LeanDegrees;
+	LeftArm.Pose = LeftRotation;
+	RightArm.Pose = RightRotation;
+	ApplyPartPlacement(/*bPreserveParticleWorldPositions=*/false);
+}
+
+// 점프 공격 프레임의 보스 월드 위치와 부위 자세를 적용한다. 착지한 프레임에만 시작을 요청한 플레이어의 카메라를 흔든다.
+void ASwarmBossManager::ApplyAnimationFrame(const FSwarmJumpAttackFrame& Frame)
+{
+	if (!GetActorLocation().Equals(Frame.ActorLocation, UE_SMALL_NUMBER))
+	{
+		SetActorLocation(Frame.ActorLocation);
+	}
+
+	ApplyJumpAttackPose(Frame.Pose);
+	if (Frame.bJustLanded)
+	{
+		if (APlayerController* Viewer = JumpAttackViewer.Get())
+		{
+			if (ASwarmBossCameraManager* Camera = Cast<ASwarmBossCameraManager>(Viewer->PlayerCameraManager))
+			{
+				Camera->PlayJumpLandingShake();
+			}
+		}
+
+		JumpAttackViewer.Reset();
+	}
 }
 
 // FormDefinition의 부위 목록에 따라 InitialParticleCount를 가중치 비율로 나누고, 부위마다 도형 중심 기준의 구체 좌표를 계산한다.
@@ -619,6 +847,9 @@ bool ASwarmBossManager::GenerateInitialParts()
 	SyncPartInstances(*FormDefinition);
 
 	// 전체를 다시 만들 때는 자세도 초기화한다. SyncPartInstances()는 같은 부위의 FSwarmPart를 재사용하므로 이전 자세가 남는다.
+	AnimationComponent->StopJumpAttack();
+	JumpAttackViewer.Reset();
+	TorsoLeanDegrees = 0.0f;
 	for (TPair<ESwarmPartId, FSwarmPart>& Pair : Parts)
 	{
 		Pair.Value.Pose = FQuat::Identity;
@@ -981,12 +1212,13 @@ void ASwarmBossManager::AddPartParticles(const FSwarmPartPlacement& Placement, d
 	}
 }
 
-// 이동 Tick을 끄고 각 도형의 메시 인스턴스와 InstanceToParticle 배열을 비운다.
+// 구체 이동·재분배 대기를 지우고 각 ISM과 InstanceToParticle 배열을 비운다. Play 중인 보스의 방향 추적 Tick은 유지한다.
 // 중앙 Particles 배열도 비우고 ExpectedParticleCount개를 담을 용량을 확보한다.
 void ASwarmBossManager::ResetParticles(int32 ExpectedParticleCount)
 {
-	SetActorTickEnabled(false);
+	SetActorTickEnabled(HasActorBegunPlay() && !Parts.IsEmpty());
 	bRebalancePending = false;
+	bHasPendingParticleMovement = false;
 
 	for (TPair<ESwarmPartId, FSwarmPart>& Entry : Parts)
 	{
@@ -1665,7 +1897,7 @@ bool ASwarmBossManager::RebalancePartsFromDefinition(float DeltaTime, TOptional<
 // Particles[ParticleId]에 소속 도형 기준의 TargetLocalPosition을 새 이동 목표로 저장한다.
 // MoveDuration이 양수이면 초반에 빠르고 끝에서 느려지는 이차 감속 곡선으로 그 시간(초)에 도착한다.
 // MoveDuration이 0이면 기존 초당 200cm 이동을 사용한다.
-// 목표 배정이 성공하면 필요한 경우 Tick을 켜고 true를 반환하며, 실제 위치는 이후 Tick에서 갱신한다.
+// 목표 배정에 성공하면 true를 반환한다. 도착해야 할 좌표가 다르면 구체 이동을 예약하고 Tick에서 실제 위치를 갱신한다.
 bool ASwarmBossManager::AssignParticleTarget(int32 ParticleId, const FVector& TargetLocalPosition, float MoveDuration)
 {
 	if (!ParticleStore.AssignTarget(ParticleId, TargetLocalPosition, MoveDuration))
@@ -1675,6 +1907,7 @@ bool ASwarmBossManager::AssignParticleTarget(int32 ParticleId, const FVector& Ta
 
 	if (ParticleStore.GetParticles()[ParticleId].LocalPosition != TargetLocalPosition)
 	{
+		bHasPendingParticleMovement = true;
 		SetActorTickEnabled(true);
 	}
 
@@ -1719,14 +1952,22 @@ bool ASwarmBossManager::AssignReconstructionTargets(const TArray<FVector>& Targe
 	return true;
 }
 
-// 프레임마다 UpdateParticleMovement()를 호출해 구체 위치를 갱신한다.
-// 해당 함수가 이동을 계속할 구체가 없다고 반환하면 Manager의 Actor Tick을 끈다.
-// 손실 재분배를 기다리는 중이고 열린 피해 구간이 없으면 모인 손실을 한 번에 재분배한 뒤 구체를 이동시킨다.
-// 재분배가 실패해도(샘플링 실패 등) 매 프레임 다시 시도하지 않도록 대기를 지운다.
-// 이동할 구체도 없고 재분배 대기도 없으면 Actor Tick을 끈다.
+// DeltaTime초만큼 대기 중에는 플레이어 방향을 추적하고, 공격 중에는 공격 자세와 위치를 먼저 적용한다.
+// 피해 구간이 닫히면 손실을 재분배한다. 구체 이동이 대기 중이고 재분배에서 이미 이동시킨 프레임이 아니면 구체 배열을 갱신한다.
+// 공격·구체 이동·재분배 대기와 방향 추적이 모두 필요 없으면 Tick을 끈다.
 void ASwarmBossManager::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
+
+	const bool bTracksPlayer = HasActorBegunPlay() && !Parts.IsEmpty();
+	if (AnimationComponent->IsPlaying())
+	{
+		ApplyAnimationFrame(AnimationComponent->AdvanceJumpAttack(DeltaTime));
+	}
+	else if (bTracksPlayer)
+	{
+		UpdateFacingTarget(DeltaTime);
+	}
 
 	TOptional<bool> RebalanceMovement;
 	if (bRebalancePending && OpenDamageWindowCount == 0)
@@ -1739,12 +1980,44 @@ void ASwarmBossManager::Tick(float DeltaTime)
 		}
 	}
 
-	const bool bStillMoving = RebalanceMovement.IsSet() ? RebalanceMovement.GetValue() : UpdateParticleMovement(DeltaTime);
+	if (!RebalanceMovement.IsSet() && bHasPendingParticleMovement)
+	{
+		UpdateParticleMovement(DeltaTime);
+	}
 
-	if (!bStillMoving && !bRebalancePending)
+	if (!bTracksPlayer && !AnimationComponent->IsPlaying() && !bHasPendingParticleMovement && !bRebalancePending)
 	{
 		SetActorTickEnabled(false);
 	}
+}
+
+// 첫 번째 플레이어 Pawn의 월드 위치를 보고 DeltaTime초 동안 FacingYawSpeed를 넘지 않도록 Actor의 Yaw만 돌린다.
+// 수평 방향이 없거나 이미 목표 방향이면 Actor와 자식 ISM의 Transform 갱신을 생략한다.
+void ASwarmBossManager::UpdateFacingTarget(float DeltaTime)
+{
+	const APlayerController* Player = GetWorld()->GetFirstPlayerController();
+	const APawn* TargetPawn = Player ? Player->GetPawn() : nullptr;
+	if (!IsValid(TargetPawn))
+	{
+		return;
+	}
+
+	FVector ToPlayer = TargetPawn->GetActorLocation() - GetActorLocation();
+	ToPlayer.Z = 0.0;
+	if (ToPlayer.IsNearlyZero())
+	{
+		return;
+	}
+
+	FRotator Rotation = GetActorRotation();
+	const float NextYaw = FMath::FixedTurn(Rotation.Yaw, ToPlayer.Rotation().Yaw, FacingYawSpeed * DeltaTime);
+	if (FMath::IsNearlyZero(FMath::FindDeltaAngleDegrees(Rotation.Yaw, NextYaw)))
+	{
+		return;
+	}
+
+	Rotation.Yaw = NextYaw;
+	SetActorRotation(Rotation);
 }
 
 // 피해 구간을 하나 연다. 열려 있는 동안 손실 자동 재분배를 미룬다.
@@ -1798,7 +2071,8 @@ FQuat ASwarmBossManager::GetPartPose(ESwarmPartId PartId) const
 	return Part ? Part->Pose : FQuat::Identity;
 }
 
-// 최상위 부위·잘못된 회전·ISM 없음은 거부하고 기존 자세를 유지한다. 통과하면 자세를 저장하고 이 부위 ISM 하나의 상대 변환만 설정한다.
+// 최상위 부위·잘못된 회전·ISM 없음은 거부하고 기존 자세를 유지한다. 통과하면 자세를 저장하고 부위 ISM의 상대 변환을 설정한다.
+// 몸통 숙임 중 직속 다리의 자세는 공통 배치 계산에서 몸통 역회전을 합쳐 적용한다.
 // 자식 부위는 부착 계층으로 함께 돌고, 구체·목표는 부위 로컬이라 함께 돈다. 바닥 높이는 기본 자세 기준이라 다시 계산하지 않는다.
 // 측정: 이 호출의 동기 실행 시간만 잰다. 자식 ISM 변환 전파 같은 엔진 내부 비용이 포함되지만, 프레임 전체 비용은 따로 확인해야 한다.
 bool ASwarmBossManager::ApplyPartPose(FSwarmPart& Part, const FQuat& Pose)
@@ -1819,10 +2093,18 @@ bool ASwarmBossManager::ApplyPartPose(FSwarmPart& Part, const FQuat& Pose)
 
 	const double Start = FPlatformTime::Seconds();
 	Part.Pose = Pose.GetNormalized();
-	const FTransform Relative = ComputeChildRelativeTransform(Part.Definition, Part.HalfExtents,
-		Part.SamplingSettings.ParticleRadius, Parent->Definition.Shape, Parent->HalfExtents,
-		Parent->SamplingSettings.ParticleRadius, Part.Pose);
-	Part.Instances->SetRelativeLocationAndRotation(Relative.GetLocation(), Relative.GetRotation());
+	if (TorsoLeanDegrees != 0.0f && Part.Definition.ParentPartId == ESwarmPartId::Torso
+		&& (Part.Definition.PartId == ESwarmPartId::LeftLeg || Part.Definition.PartId == ESwarmPartId::RightLeg))
+	{
+		ApplyPartPlacement(/*bPreserveParticleWorldPositions=*/false);
+	}
+	else
+	{
+		const FTransform Relative = ComputeChildRelativeTransform(Part.Definition, Part.HalfExtents,
+			Part.SamplingSettings.ParticleRadius, Parent->Definition.Shape, Parent->HalfExtents,
+			Parent->SamplingSettings.ParticleRadius, Part.Pose);
+		Part.Instances->SetRelativeLocationAndRotation(Relative.GetLocation(), Relative.GetRotation());
+	}
 
 	UE_LOG(LogSwarmBossManager, Display, TEXT("Pose %s: %s Time=%.2fms"), *UEnum::GetValueAsString(Part.Definition.PartId),
 		*Part.Pose.Rotator().ToString(), (FPlatformTime::Seconds() - Start) * 1000.0);
@@ -2004,9 +2286,10 @@ bool ASwarmBossManager::UpdateParticleMovement(float DeltaTime, const FRebalance
 		Instances->MarkRenderStateDirty();
 	}
 
+	bHasPendingParticleMovement = bHasMovingParticles;
 	if (Placement)
 	{
-		if (bHasMovingParticles)
+		if (bHasPendingParticleMovement)
 		{
 			SetActorTickEnabled(true);
 		}

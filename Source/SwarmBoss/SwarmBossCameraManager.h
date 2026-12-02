@@ -19,4 +19,11 @@ public:
 
 	/** Constructor */
 	ASwarmBossCameraManager();
+	void PlayJumpLandingShake();
+
+protected:
+	virtual void ApplyCameraModifiers(float DeltaTime, FMinimalViewInfo& InOutPOV) override;
+
+private:
+	double LandingShakeStartedAt = -1.0;
 };
