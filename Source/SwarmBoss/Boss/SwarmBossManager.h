@@ -67,8 +67,8 @@ public:
 
 	bool RemoveInstance(const UPrimitiveComponent* HitComponent, int32 InstanceIndex);
 
-	// 여러 피격 결과(Hit.GetActor()가 이 Manager, Hit.Item이 인스턴스 번호)에 해당하는 구체를 모두 제거하고 제거한 수를 반환한다.
-	int32 RemoveHitInstances(TConstArrayView<FHitResult> Hits);
+	// 이 Manager의 중앙 배열 인덱스인 ParticleIds로 활성 구체를 제거하고 실제 제거한 수를 반환한다.
+	int32 RemoveHitParticles(TConstArrayView<int32> ParticleIds);
 	bool TransferParticle(int32 ParticleId, ESwarmPartId DestinationPartId);
 
 	int32 TransferParticlesToTargets(ESwarmPartId SourcePartId, ESwarmPartId DestinationPartId,
@@ -127,6 +127,9 @@ public:
 	// 피해 구간을 연 투사체가 보스를 벗어났는지 판단할 때 쓴다. 구체를 하나씩 보지 않으므로 부위 수만큼만 계산한다.
 	FBox GetSwarmBounds() const;
 
+	// 월드 이동 선분에 닿은 활성 구체의 ParticleId 목록을 반환한다. ProjectileRadius는 월드 반지름(cm)이다.
+	TArray<int32> FindHitParticleIds(const FVector& WorldStart, const FVector& WorldEnd, double ProjectileRadius) const;
+
 	virtual void Tick(float DeltaTime) override;
 
 protected:
@@ -134,6 +137,9 @@ protected:
 
 private:
 	friend class FSwarmManagerBehaviorTest;
+	friend class FSwarmParticleHitGridTest;
+	friend class FSwarmParticleHitQueryTest;
+	friend class FSwarmProjectileTest;
 	friend class FSwarmNeighborTransferTest;
 	friend class FSwarmAutoRebalanceTest;
 	friend class FSwarmJointPoseTest;
@@ -151,13 +157,21 @@ private:
 		TArray<FSwarmParticle> Particles;
 	};
 
+	// 배치 확정 이후 구체가 이동한 프레임의 비용을 모아, 이동이 끝날 때 한 번만 출력한다.
+	struct FParticleMovementTiming
+	{
+		int32 Frames = 0;
+		uint64 TotalCycles = 0;
+		uint64 PeakCycles = 0;
+	};
+
 	// 재구성 목표를 배정한 시점부터 도착까지의 게임 시간(초). 변경한 값은 다음 목표 배정부터 적용한다.
 	UPROPERTY(EditAnywhere, Category="Swarm|Movement", meta=(ClampMin="0.01", UIMin="0.01", Units="s"))
 	float ReconstructionDuration = 0.8f;
 
 	bool InitializeParticles(TConstArrayView<FSwarmPartPlacement> Placements, double ParticleRadius);
 	void AddPartParticles(const FSwarmPartPlacement& Placement, double ParticleRadius);
-	void ResetParticles(int32 ExpectedParticleCount);
+	void ResetParticles(int32 ExpectedParticleCount, double ParticleRadius);
 
 	bool ValidateFormDefinition(const USwarmFormDefinition& Definition) const;
 	void SyncPartInstances(const USwarmFormDefinition& Definition);
@@ -171,7 +185,7 @@ private:
 	void ApplyJumpAttackPose(const FSwarmJumpAttackPose& Pose);
 	void ApplyAnimationFrame(const FSwarmJumpAttackFrame& Frame);
 	void UpdateFacingTarget(float DeltaTime);
-	int32 ApplyPartTransforms(const FRebalancePlacement& Placement, bool bDeferBodyTransforms);
+	void ApplyPartTransforms(const FRebalancePlacement& Placement);
 	bool PrepareRebalanceParticles(FRebalancePlacement& Placement, const TMap<int32, ESwarmPartId>& Destinations) const;
 	bool RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts,
 		float DeltaTime = 0.0f, TOptional<bool>* OutMovement = nullptr);
@@ -189,6 +203,8 @@ private:
 
 	FSwarmPart* FindPartByComponent(const UPrimitiveComponent* HitComponent);
 	bool UpdateParticleMovement(float DeltaTime, const FRebalancePlacement* Placement = nullptr, bool* OutApplied = nullptr);
+	void RecordParticleMovementTiming(uint64 TotalCycles);
+	void LogParticleMovementTiming();
 
 	// 초기 생성할 부위의 도형·종횡비·배분 가중치를 담은 형태 데이터. 비어 있으면 생성하지 않는다.
 	// 부위별 ISM은 생성 시점에 이 데이터의 부위 목록대로 만들어진다.
@@ -243,6 +259,7 @@ private:
 
 	// 배정이나 재분배로 아직 목표 로컬 좌표에 도착하지 않은 구체의 이동을 다음 Tick에서 갱신한다.
 	bool bHasPendingParticleMovement = false;
+	FParticleMovementTiming ParticleMovementTiming;
 
 	FSwarmParticleStore ParticleStore;
 

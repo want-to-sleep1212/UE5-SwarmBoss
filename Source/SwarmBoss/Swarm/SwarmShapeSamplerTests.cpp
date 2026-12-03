@@ -17,6 +17,7 @@
 #include "Boss/SwarmBossManager.h"
 #include "Boss/SwarmFormDefinition.h"
 #include "Boss/SwarmTransferPlanner.h"
+#include "Swarm/SwarmGridCoordinates.h"
 #include "Swarm/SwarmTargetAssigner.h"
 #include "Projectiles/SwarmProjectile.h"
 #include "Engine/StaticMeshActor.h"
@@ -285,7 +286,7 @@ bool FSwarmPreviewTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmManagerBehaviorTest, "SwarmBoss.Stage2.ManagerBehavior",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// 임시 Manager에서 교환 삭제, 연결 정보, 이동, 축소 재구성, 엔진 피격과 초기 전체 개수 배분을 검증한다.
+// 임시 Manager에서 교환 삭제, 연결 정보, 이동, 축소 재구성, 격자 피격과 초기 전체 개수 배분을 검증한다.
 bool FSwarmManagerBehaviorTest::RunTest(const FString& Parameters)
 {
 	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
@@ -301,6 +302,9 @@ bool FSwarmManagerBehaviorTest::RunTest(const FString& Parameters)
 		FSwarmSamplingSettings Settings;
 		FVector AppliedHalfExtents = FVector::ZeroVector;
 		UInstancedStaticMeshComponent* Instances = Boss->GetPartInstances(ESwarmPartId::Torso);
+
+		TestTrue(TEXT("New part collision is disabled"), Instances->GetCollisionEnabled() == ECollisionEnabled::NoCollision);
+		TestFalse(TEXT("New part has no physics state"), Instances->IsPhysicsStateCreated());
 
 		// 몸통에만 샘플러 결과를 넣고 왼팔은 비워서 기존 단일 도형 실행 검증을 유지한다.
 		auto Generate = [&]()
@@ -384,6 +388,8 @@ bool FSwarmManagerBehaviorTest::RunTest(const FString& Parameters)
 		};
 
 		Settings.ParticleCount = 50;
+		// 기존 ISM에 충돌 프로필이 남아 있어도 재초기화할 때 끄는지 확인한다.
+		Instances->SetCollisionProfileName(UCollisionProfile::BlockAll_ProfileName);
 		Generate();
 		TestTrue(TEXT("Engine sphere mesh loaded"), Instances->GetStaticMesh() != nullptr);
 		TestEqual(TEXT("Rendered instance count"), Instances->GetInstanceCount(), 50);
@@ -393,10 +399,10 @@ bool FSwarmManagerBehaviorTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Instance transform exists"), Instances->GetInstanceTransform(0, Instance, false));
 		TestTrue(TEXT("Particle scale independent of shape"), Instance.GetScale3D().Equals(FVector(0.2), 1.e-6));
 
-		TestTrue(TEXT("Query-only profile"), Instances->GetCollisionEnabled() == ECollisionEnabled::QueryOnly);
-		TestTrue(TEXT("SwarmSphere object type"), Instances->GetCollisionObjectType() == ECC_GameTraceChannel3);
-		TestTrue(TEXT("PlayerProjectile overlap response"),
-			Instances->GetCollisionResponseToChannel(ECC_GameTraceChannel2) == ECR_Overlap);
+		TestTrue(TEXT("Reused part collision is disabled"), Instances->GetCollisionEnabled() == ECollisionEnabled::NoCollision);
+		TestFalse(TEXT("Reused part has no physics state"), Instances->IsPhysicsStateCreated());
+		const FBodyInstance* Body = Instances->GetBodyInstance(NAME_None, /*bGetWelded=*/false, /*Index=*/0);
+		TestFalse(TEXT("First instance has no Chaos body"), Body && Body->IsValidBodyInstance());
 		Boss->SetActorLocationAndRotation(FVector(100, 200, 300), FRotator(0, 90, 0));
 
 		const int32 PreviousCount = Instances->GetInstanceCount();
@@ -500,38 +506,28 @@ bool FSwarmManagerBehaviorTest::RunTest(const FString& Parameters)
 			CheckInstanceMappings();
 		}
 
-		Boss->ResetParticles(0);
+		Boss->ResetParticles(0, Settings.ParticleRadius);
 		TestEqual(TEXT("Clear removes all instances"), Instances->GetInstanceCount(), 0);
 		CheckInstanceMappings();
 
-		// 이동·회전된 Actor의 단일 구체를 엔진 Object Trace로 식별한다.
+		// 이동·회전된 Actor의 단일 구체를 해당 월드 경로에서 찾는다.
 		Settings.SpacingMargin = 2;
 		Settings.ParticleCount = 1;
 		Generate();
 		CheckInstanceMappings();
 
-		FCollisionObjectQueryParams ObjectQuery;
-		ObjectQuery.AddObjectTypesToQuery(ECC_GameTraceChannel3);
-
 		// 몸통은 바닥 맞춤으로 Manager 위로 올라가 있으므로 몸통 ISM 중심을 지나도록 쏜다.
 		const FVector Center = Instances->GetComponentLocation();
-		FHitResult Hit;
-		const bool bHit = World->LineTraceSingleByObjectType(
-			Hit,
-			Center - FVector(100, 0, 0),
-			Center + FVector(100, 0, 0),
-			ObjectQuery);
-
-		TestTrue(TEXT("Object trace hits query-only sphere"), bHit);
-		TestTrue(TEXT("Trace identifies preview component"), Hit.GetComponent() == Instances);
-		TestEqual(TEXT("Trace returns instance zero"), Hit.Item, 0);
+		const FVector Offset(100.0, 0.0, 0.0);
+		const TArray<int32> HitIds = Boss->FindHitParticleIds(Center - Offset, Center + Offset, 0.0);
+		TestTrue(TEXT("Grid returns the only particle ID"), HitIds == TArray<int32>({0}));
 
 		TestFalse(TEXT("Null removal target rejected"), Boss->RemoveInstance(nullptr, 0));
 		TestFalse(TEXT("Negative removal index rejected"), Boss->RemoveInstance(Instances, -1));
 		TestFalse(TEXT("Out-of-range removal rejected"), Boss->RemoveInstance(Instances, 1));
 		TestEqual(TEXT("Invalid removal preserves instance"), Instances->GetInstanceCount(), 1);
 
-		TestTrue(TEXT("Hit instance removed"), Boss->RemoveInstance(Hit.GetComponent(), Hit.Item));
+		TestEqual(TEXT("Hit particle removed"), Boss->RemoveHitParticles(HitIds), 1);
 		TestEqual(TEXT("No instance remains"), Instances->GetInstanceCount(), 0);
 		TestEqual(TEXT("No active particle remains"), Boss->GetActiveParticleCount(), 0);
 
@@ -541,13 +537,7 @@ bool FSwarmManagerBehaviorTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Regeneration setting preserved"), Settings.ParticleCount, 1);
 		CheckInstanceMappings();
 
-		FHitResult HitAfterRemoval;
-		TestFalse(TEXT("Removed sphere no longer collides"), World->LineTraceSingleByObjectType(
-			HitAfterRemoval,
-			Center - FVector(100, 0, 0),
-			Center + FVector(100, 0, 0),
-			ObjectQuery));
-
+		TestTrue(TEXT("Removed sphere leaves no grid hit"), Boss->FindHitParticleIds(Center - Offset, Center + Offset, 0.0).IsEmpty());
 
 		// 에디터용 초기 전체 개수의 0·소수·나머지 배분을 검증한다. 재생성 후 중앙 데이터와 ISM 수가 같아야 한다.
 		for (int32 TotalCount : {0, 1, 2, 5, 100, 1000})
@@ -589,6 +579,290 @@ bool FSwarmManagerBehaviorTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Invalid setting preserves existing particles"), Boss->GetActiveParticleCount(), 1000);
 
 	}
+
+	World->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmParticleHitGridTest, "SwarmBoss.Stage2.ParticleHitGrid",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// 매니저의 생성·이동·교환 삭제·부위 이전·재분배 경로에서 활성 ParticleId가 각자의 현재 셀에 한 번만 등록되는지 검증한다.
+// 같은 셀 내 이동과 셀 경계 통과에서 중심 경계가 확장되고, 삭제 후 유지되며, 전체 초기화에서 새로 만들어지는지도 확인한다.
+bool FSwarmParticleHitGridTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient world"), World))
+	{
+		return false;
+	}
+
+	ASwarmBossManager* Boss = SpawnTwoPartManager(World);
+	if (!TestNotNull(TEXT("Manager"), Boss) || !TestTrue(TEXT("Generate parts"), Boss->GenerateInitialParts()))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	const FSwarmParticleStore& Store = Boss->ParticleStore;
+	const FSwarmSamplingSettings Settings;
+	TestEqual(TEXT("Default hit grid cell size"), Store.GetHitGridCellSize(), 50.0);
+
+	constexpr ESwarmPartId Torso = ESwarmPartId::Torso;
+	constexpr ESwarmPartId Arm = ESwarmPartId::LeftArm;
+	const FVector Positions[] = {FVector(-25.0, 0.0, 0.0), FVector(-1.0, 0.0, 0.0), FVector(-49.0, 0.0, 0.0)};
+	const FSwarmPartPlacement InitialPlacements[] = {{Torso, Positions}, {Arm, {}}};
+	if (!TestTrue(TEXT("Initialize three particles in the same negative cell"),
+		Boss->InitializeParticles(InitialPlacements, Settings.ParticleRadius)))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	// 두 부위의 모든 셀을 순회해 중앙 배열의 현재 소속·로컬 좌표와 비교한다. 중복이나 누락도 함께 검사한다.
+	const auto CheckMembership = [&]()
+	{
+		const TArray<FSwarmParticle>& Particles = Store.GetParticles();
+		TSet<int32> SeenIds;
+
+		for (ESwarmPartId PartId : {Torso, Arm})
+		{
+			const FSwarmPartHitGrid* Grid = Store.FindPartHitGrid(PartId);
+			if (!Grid)
+			{
+				continue;
+			}
+
+			for (const TPair<FIntVector, TArray<int32>>& Cell : Grid->Cells)
+			{
+				TestFalse(TEXT("Empty cells are erased"), Cell.Value.IsEmpty());
+				for (int32 ParticleId : Cell.Value)
+				{
+					if (TestTrue(TEXT("Cell refers to an existing particle"), Particles.IsValidIndex(ParticleId)))
+					{
+						const FSwarmParticle& Particle = Particles[ParticleId];
+						TestTrue(TEXT("Cell stores an active particle of its own part"), Particle.bActive && Particle.PartId == PartId);
+						TestEqual(TEXT("Particle is in the cell of its applied position"), Cell.Key,
+							SwarmGrid::ToCell(Particle.LocalPosition, Store.GetHitGridCellSize()));
+						TestTrue(TEXT("Bounds contain the applied center"), Grid->LocalCenterBounds.IsInsideOrOn(Particle.LocalPosition));
+						TestFalse(TEXT("Particle is registered once"), SeenIds.Contains(ParticleId));
+						SeenIds.Add(ParticleId);
+					}
+				}
+			}
+		}
+
+		TestEqual(TEXT("Every active particle is registered"), SeenIds.Num(), Store.GetActiveParticleCount());
+	};
+
+	// 지정한 몸통 셀에 등록된 ParticleId 수를 센다. 생성하지 않았거나 제거한 셀은 0을 반환한다.
+	const auto CountTorsoCell = [&](const FIntVector& Cell)
+	{
+		const FSwarmPartHitGrid* Grid = Store.FindPartHitGrid(Torso);
+		const TArray<int32>* ParticleIds = Grid ? Grid->Cells.Find(Cell) : nullptr;
+		return ParticleIds ? ParticleIds->Num() : 0;
+	};
+
+	const FIntVector NegativeCell(-1, 0, 0);
+	const FIntVector PositiveCell(1, 0, 0);
+	TestEqual(TEXT("All three negative positions share a cell"), CountTorsoCell(NegativeCell), 3);
+	TestNull(TEXT("Empty part has no grid yet"), Store.FindPartHitGrid(Arm));
+	CheckMembership();
+
+	TestTrue(TEXT("Assign a new target within the same cell"), Boss->AssignParticleTarget(0, FVector(-49.5, 0.0, 0.0)));
+	Boss->Tick(1.0f);
+	TestEqual(TEXT("Moving within a cell preserves membership"), CountTorsoCell(NegativeCell), 3);
+	TestEqual(TEXT("Moving within a cell can expand bounds"), Store.FindPartHitGrid(Torso)->LocalCenterBounds.Min.X, -49.5);
+
+	const FVector OutsideTarget(65.0, 0.0, 0.0);
+	TestTrue(TEXT("Assign a target across the cell boundary"), Boss->AssignParticleTarget(0, OutsideTarget));
+	TestEqual(TEXT("Assigning a target leaves the existing cell intact"), CountTorsoCell(NegativeCell), 3);
+	TestEqual(TEXT("Assigning a target does not register it"), CountTorsoCell(PositiveCell), 0);
+
+	Boss->Tick(1.0f);
+	TestEqual(TEXT("Moving across the boundary leaves two IDs behind"), CountTorsoCell(NegativeCell), 2);
+	TestEqual(TEXT("Moving across the boundary registers one ID in the new cell"), CountTorsoCell(PositiveCell), 1);
+	TestEqual(TEXT("Bounds extend to the new applied center"), Store.FindPartHitGrid(Torso)->LocalCenterBounds.Max, OutsideTarget);
+	CheckMembership();
+
+	TestTrue(TEXT("Remove the moved particle"), Boss->RemoveInstance(Boss->GetPartInstances(Torso), 0));
+	TestEqual(TEXT("Removed ID leaves no empty cell"), CountTorsoCell(PositiveCell), 0);
+	TestEqual(TEXT("Swap updates the other instance index"), Store.GetParticles()[2].InstanceIndex, 0);
+	TestEqual(TEXT("Swap leaves cell membership unchanged"), CountTorsoCell(NegativeCell), 2);
+	TestEqual(TEXT("Removing the outer particle does not shrink the bounds"), Store.FindPartHitGrid(Torso)->LocalCenterBounds.Max, OutsideTarget);
+	CheckMembership();
+
+	if (TestTrue(TEXT("Transfer a particle to the arm"), Boss->TransferParticle(1, Arm)))
+	{
+		TestEqual(TEXT("Transfer removes only the transferred ID from the source cell"), CountTorsoCell(NegativeCell), 1);
+		const FSwarmPartHitGrid* ArmGrid = Store.FindPartHitGrid(Arm);
+		if (TestNotNull(TEXT("Transfer registers in the destination part"), ArmGrid))
+		{
+			const FBox BeforePose = ArmGrid->LocalCenterBounds;
+			TestTrue(TEXT("Pose the arm"), Boss->SetPartPose(Arm, FRotator(20.0, 0.0, 0.0)));
+			TestTrue(TEXT("Part pose preserves the local center bounds"), ArmGrid->LocalCenterBounds.Equals(BeforePose));
+		}
+		CheckMembership();
+	}
+
+	const FVector NewCenter(69.0, 0.0, 0.0);
+	const FSwarmPartPlacement NewPlacements[] = {{Torso, MakeArrayView(&NewCenter, 1)}, {Arm, {}}};
+	if (TestTrue(TEXT("Reinitialize with a larger reference particle radius"), Boss->InitializeParticles(NewPlacements, 20.0)))
+	{
+		TestEqual(TEXT("Cell size is set on initialization"), Store.GetHitGridCellSize(), 70.0);
+		TestNull(TEXT("Reinitialization clears the old arm grid"), Store.FindPartHitGrid(Arm));
+		TestEqual(TEXT("Old cell is cleared"), CountTorsoCell(NegativeCell), 0);
+		TestEqual(TEXT("Newly initialized ID uses the new cell size"), CountTorsoCell(FIntVector::ZeroValue), 1);
+		TestTrue(TEXT("Reinitialization resets the bounds to the new center"),
+			Store.FindPartHitGrid(Torso)->LocalCenterBounds.Equals(FBox(NewCenter, NewCenter)));
+		CheckMembership();
+	}
+
+	if (TestTrue(TEXT("Regenerate sampled parts"), Boss->GenerateInitialParts())
+		&& TestTrue(TEXT("Rebalance both parts in the normal manager path"), Boss->RebalanceParts(Torso, Arm, 1, 1)))
+	{
+		CheckMembership();
+		Boss->Tick(0.25f);
+		CheckMembership();
+	}
+
+	World->DestroyWorld(false);
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmParticleHitQueryTest, "SwarmBoss.Stage2.ParticleHitQuery",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+// 피격 격자의 조회 결과를 실제 ISM 중심을 전수 검사한 결과와 비교한다.
+// 선분 끝과 점 조회, 탄 크기, 이동 중인 구체, Gap, 부위 스케일과 이전, 제거 후 재조회를 검증한다.
+bool FSwarmParticleHitQueryTest::RunTest(const FString& Parameters)
+{
+	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
+	if (!TestNotNull(TEXT("Transient world"), World))
+	{
+		return false;
+	}
+
+	ASwarmBossManager* Boss = SpawnTwoPartManager(World);
+	if (!TestNotNull(TEXT("Manager"), Boss) || !TestTrue(TEXT("Generate parts"), Boss->GenerateInitialParts()))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	constexpr ESwarmPartId TorsoId = ESwarmPartId::Torso;
+	constexpr ESwarmPartId ArmId = ESwarmPartId::LeftArm;
+	const FVector TorsoPositions[] =
+	{
+		FVector(-30.0, 0.0, 0.0),
+		FVector::ZeroVector,
+		FVector(30.0, 0.0, 0.0),
+		FVector(0.0, 25.0, 0.0),
+		FVector(0.0, 25.25, 0.0),
+		FVector(0.0, 20.0, 20.0)
+	};
+	const FVector ArmPositions[] = {FVector::ZeroVector};
+	const int32 ArmParticleId = UE_ARRAY_COUNT(TorsoPositions);
+	const FSwarmPartPlacement Placements[] = {{TorsoId, TorsoPositions}, {ArmId, ArmPositions}};
+	if (!TestTrue(TEXT("Initialize fixed positions"), Boss->InitializeParticles(Placements, 10.0)))
+	{
+		World->DestroyWorld(false);
+		return false;
+	}
+
+	// 실제 ISM의 월드 중심을 전수 검사한다. 정렬해서 조회의 셀 순서와 무관하게 ID와 중복 여부를 비교한다.
+	const auto CheckQuery = [&](const TCHAR* Description, const FVector& Start, const FVector& End, double ProjectileRadius)
+	{
+		const FVector Segment = End - Start;
+		const double SegmentLengthSquared = Segment.SizeSquared();
+		const double HitDistanceSquared = FMath::Square(ProjectileRadius + 10.0);
+		const TArray<FSwarmParticle>& Particles = Boss->GetParticles();
+		TArray<int32> ExpectedIds;
+
+		for (int32 ParticleId = 0; ParticleId < Particles.Num(); ++ParticleId)
+		{
+			const FSwarmParticle& Particle = Particles[ParticleId];
+			if (!Particle.bActive)
+			{
+				continue;
+			}
+
+			FTransform InstanceWorld;
+			if (TestTrue(TEXT("Read the active instance's world transform"),
+				Boss->GetPartInstances(Particle.PartId)->GetInstanceTransform(Particle.InstanceIndex, InstanceWorld, true)))
+			{
+				const FVector Center = InstanceWorld.GetLocation();
+				const double Fraction = SegmentLengthSquared > 0.0
+					? FMath::Clamp(FVector::DotProduct(Center - Start, Segment) / SegmentLengthSquared, 0.0, 1.0)
+					: 0.0;
+
+				if (FVector::DistSquared(Center, Start + Fraction * Segment) <= HitDistanceSquared)
+				{
+					ExpectedIds.Add(ParticleId);
+				}
+			}
+		}
+
+		TArray<int32> ActualIds = Boss->FindHitParticleIds(Start, End, ProjectileRadius);
+		ActualIds.Sort();
+		TestTrue(Description, ActualIds == ExpectedIds);
+		return ActualIds;
+	};
+
+	UInstancedStaticMeshComponent* Torso = Boss->GetPartInstances(TorsoId);
+	UInstancedStaticMeshComponent* Arm = Boss->GetPartInstances(ArmId);
+	const FVector TorsoCenter = Torso->GetComponentLocation();
+	const FVector EndpointOffset(5.0, 0.0, 0.0);
+	const int32 InitialCount = Boss->GetActiveParticleCount();
+	const TArray<int32> ShortSegmentHits = CheckQuery(TEXT("Short segment matches full scan"),
+		TorsoCenter - EndpointOffset, TorsoCenter + EndpointOffset, 15.0);
+	TestTrue(TEXT("Both end caps and exact tangency hit, while the AABB corner misses"),
+		ShortSegmentHits == TArray<int32>({0, 1, 2, 3}));
+
+	const TArray<int32> SmallPointHits = CheckQuery(TEXT("Zero-length query matches full scan with smaller projectile"),
+		TorsoCenter, TorsoCenter, 14.5);
+	const TArray<int32> LargePointHits = CheckQuery(TEXT("Zero-length query matches full scan with larger projectile"),
+		TorsoCenter, TorsoCenter, 15.5);
+	TestTrue(TEXT("A larger projectile can hit more IDs without rebuilding the grid"),
+		SmallPointHits == TArray<int32>({1}) && LargePointHits == TArray<int32>({1, 3, 4}));
+
+	const FVector Gap = Boss->GetJointWorldLocation(TorsoId, ArmId);
+	const FVector GapInArm = Arm->GetComponentTransform().InverseTransformPosition(Gap);
+	const FSwarmPart& ArmPart = Boss->Parts.FindChecked(ArmId);
+	TestFalse(TEXT("Joint center lies outside the nominal arm shape"),
+		FSwarmShapeSampler::Contains(GapInArm, ArmPart.Definition.Shape, ArmPart.HalfExtents));
+
+	const FVector GapOffset(30.0, 0.0, 0.0);
+	TestTrue(TEXT("An empty gap returns no hit"),
+		CheckQuery(TEXT("Empty gap matches full scan"), Gap - GapOffset, Gap + GapOffset, 15.0).IsEmpty());
+	TestTrue(TEXT("Move the arm particle toward the gap"), Boss->AssignParticleTarget(ArmParticleId, GapInArm));
+	TestTrue(TEXT("Query uses applied position before movement"),
+		CheckQuery(TEXT("Pending target is not the current center"), Gap - GapOffset, Gap + GapOffset, 15.0).IsEmpty());
+	Boss->Tick(5.0f);
+	TestTrue(TEXT("Query hits the arm particle outside its nominal shape"),
+		CheckQuery(TEXT("Occupied gap matches full scan"), Gap - GapOffset, Gap + GapOffset, 15.0)
+			== TArray<int32>({ArmParticleId}));
+
+	Arm->SetRelativeScale3D(FVector(0.5, 1.5, 0.75));
+	if (TestTrue(TEXT("Transfer to an arm with different component axes"), Boss->TransferParticle(0, ArmId)))
+	{
+		const FVector TransferredCenter = TorsoCenter + TorsoPositions[0];
+		const FVector QueryPoint = TransferredCenter - FVector(20.0, 0.0, 0.0);
+		TestTrue(TEXT("Compressed local axis does not miss the fixed world radius"),
+			CheckQuery(TEXT("Transferred particle matches full scan"), QueryPoint, QueryPoint, 15.0) == TArray<int32>({0}));
+
+		Boss->SetActorRotation(FRotator(10.0, 35.0, 15.0));
+		CheckQuery(TEXT("Rotated parts match full scan on a cross-part path"),
+			Torso->GetComponentLocation(), Arm->GetComponentLocation(), 15.0);
+	}
+
+	TestEqual(TEXT("Queries do not remove particles"), Boss->GetActiveParticleCount(), InitialCount);
+	TestEqual(TEXT("Queries never open a damage window"), Boss->GetOpenDamageWindowCount(), 0);
+	const FSwarmParticle& ArmParticle = Boss->GetParticles()[ArmParticleId];
+	const FVector CurrentArmCenter = Arm->GetComponentTransform().TransformPosition(ArmParticle.LocalPosition);
+	TestTrue(TEXT("Remove the arm particle through the existing path"), Boss->RemoveInstance(Arm, ArmParticle.InstanceIndex));
+	TestFalse(TEXT("A removed particle never appears in a subsequent query"),
+		CheckQuery(TEXT("Query after removal matches full scan"), CurrentArmCenter, CurrentArmCenter, 0.0).Contains(ArmParticleId));
 
 	World->DestroyWorld(false);
 	return true;
@@ -644,7 +918,8 @@ bool FSwarmTwoPartRemovalTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Initial combined active count"), Boss->GetActiveParticleCount(), 90);
 
 	const TArray<FSwarmParticle>& Particles = Boss->GetParticles();
-	auto TraceAndRemove = [&](UInstancedStaticMeshComponent* ExpectedPart, ESwarmPartId PartId)
+	// PartId 부위의 첫 인스턴스 월드 중심을 조회하고, 중앙 배열에서 기대한 ID만 제거한다.
+	auto QueryAndRemove = [&](UInstancedStaticMeshComponent* ExpectedPart, ESwarmPartId PartId)
 	{
 		FTransform Instance;
 
@@ -655,34 +930,25 @@ bool FSwarmTwoPartRemovalTest::RunTest(const FString& Parameters)
 		}
 
 		const FVector Center = Instance.GetLocation();
-		FCollisionObjectQueryParams Query;
-		Query.AddObjectTypesToQuery(ECC_GameTraceChannel3);
-		FHitResult Hit;
-
-		if (!TestTrue(TEXT("Trace hits the expected ISM"),
-			World->LineTraceSingleByObjectType(Hit, Center - FVector(100, 0, 0), Center, Query) &&
-			Hit.GetComponent() == ExpectedPart))
+		const int32 ParticleId = Particles.IndexOfByPredicate([PartId](const FSwarmParticle& Particle)
 		{
-			return;
-		}
-
-		const int32 ParticleId = Particles.IndexOfByPredicate([&](const FSwarmParticle& Particle)
-		{
-			return Particle.PartId == PartId && Particle.InstanceIndex == Hit.Item && Particle.bActive;
+			return Particle.PartId == PartId && Particle.InstanceIndex == 0 && Particle.bActive;
 		});
 
-		if (TestTrue(TEXT("Trace resolves to an active particle in that part"), ParticleId != INDEX_NONE))
+		const TArray<int32> HitIds = Boss->FindHitParticleIds(Center, Center, 0.0);
+		if (TestTrue(TEXT("Grid returns the active particle of the expected part"),
+			ParticleId != INDEX_NONE && HitIds == TArray<int32>({ParticleId})))
 		{
-			TestTrue(TEXT("Trace removes its instance"), Boss->RemoveInstance(Hit.GetComponent(), Hit.Item));
+			TestEqual(TEXT("Grid hit removes its instance"), Boss->RemoveHitParticles(HitIds), 1);
 			TestFalse(TEXT("Correct particle was deactivated"), Particles[ParticleId].bActive);
 		}
 	};
 
-	TraceAndRemove(LeftArm, ESwarmPartId::LeftArm);
+	QueryAndRemove(LeftArm, ESwarmPartId::LeftArm);
 	TestEqual(TEXT("Arm hit preserves torso count"), Torso->GetInstanceCount(), 60);
 	TestEqual(TEXT("Arm hit removes only one arm instance"), LeftArm->GetInstanceCount(), 29);
 
-	TraceAndRemove(Torso, ESwarmPartId::Torso);
+	QueryAndRemove(Torso, ESwarmPartId::Torso);
 	TestEqual(TEXT("Torso hit removes only one torso instance"), Torso->GetInstanceCount(), 59);
 	TestEqual(TEXT("Torso hit preserves arm count"), LeftArm->GetInstanceCount(), 29);
 
@@ -1935,8 +2201,8 @@ bool FSwarmManagerDensityTest::RunTest(const FString& Parameters)
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FSwarmProjectileTest, "SwarmBoss.Stage2.ProjectileAttack",
 	EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
 
-// 관통 구체 투사체가 경로에 닿는 구체(중심이 경로에서 투사체 반지름 + 구체 반지름 안)를 모두 지우고 멈추지 않고 지나가는지,
-// 대응표가 유지되는지, 벽에 닿으면 사라지는지, 빈 공간에서는 그대로 날아가는지 검증한다.
+// 실제 투사체가 격자로 여러 구체를 제거하고 Gap에서 피해 구간을 유지하며, 통과나 소멸 뒤 재분배를 시작하는지 검증한다.
+// 벽에서 멈추는 탄 중심까지만 검사하는지, 보스 참조가 없거나 만료되어도 장애물 조회와 비행이 동작하는지도 확인한다.
 bool FSwarmProjectileTest::RunTest(const FString& Parameters)
 {
 	UWorld* World = UWorld::CreateWorld(EWorldType::Game, false);
@@ -1980,7 +2246,7 @@ bool FSwarmProjectileTest::RunTest(const FString& Parameters)
 	if (TestNotNull(TEXT("Projectile"), Projectile))
 	{
 		const int32 Before = Boss->GetActiveParticleCount();
-		Projectile->Launch(Direction, 6000.0f, ProjectileRadius);
+		Projectile->Launch(Direction, 6000.0f, ProjectileRadius, Boss);
 		bool bStopped = false;
 
 		// 0.05초 × 20 = 6000cm를 날아 몸 전체를 지나간다.
@@ -2021,7 +2287,7 @@ bool FSwarmProjectileTest::RunTest(const FString& Parameters)
 		}
 	}
 
-	// 보스 안에서 사라지면(바닥·벽·수명 등) EndPlay에서 피해 구간을 닫는다. 첫 투사체의 터널과 겹치지 않게 +Y로 쏜다.
+	// 보스 안에서 사라져도 피해 구간을 닫는다. 첫 투사체의 터널과 겹치지 않게 +Y로 쏜다.
 	// 테스트용 임시 월드에는 World Context가 없어 Actor를 파괴할 때마다 엔진 경고가 나온다(횟수 무관).
 	AddExpectedMessage(TEXT("World has no context"), ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, 0, false);
 
@@ -2029,7 +2295,7 @@ bool FSwarmProjectileTest::RunTest(const FString& Parameters)
 
 	if (TestNotNull(TEXT("Inside projectile"), Inside))
 	{
-		Inside->Launch(FVector(0.0, 1.0, 0.0), 6000.0f, ProjectileRadius);
+		Inside->Launch(FVector(0.0, 1.0, 0.0), 6000.0f, ProjectileRadius, Boss);
 
 		for (int32 Step = 0; Step < 200 && Boss->GetOpenDamageWindowCount() == 0; ++Step)
 		{
@@ -2039,10 +2305,57 @@ bool FSwarmProjectileTest::RunTest(const FString& Parameters)
 		TestEqual(TEXT("Hitting the swarm opens a damage window"), Boss->GetOpenDamageWindowCount(), 1);
 		Inside->Destroy();
 		TestEqual(TEXT("Destroying inside the swarm closes the window"), Boss->GetOpenDamageWindowCount(), 0);
+
+		const int32 Remaining = Boss->GetActiveParticleCount();
+		TestTrue(TEXT("Loss is still pending after the last window closes"), Boss->IsRebalancePending());
+		Boss->Tick(0.0f);
+		TestFalse(TEXT("Manager processes the loss on its next tick"), Boss->IsRebalancePending());
+		TestEqual(TEXT("Arm reaches its weighted count"), CountActivePartParticles(*Boss, ESwarmPartId::LeftArm), Remaining / 3);
 	}
 
-	// 벽(WorldStatic 상자)에 닿으면 멈추고 사라진다.
+	constexpr ESwarmPartId TorsoId = ESwarmPartId::Torso;
+	constexpr ESwarmPartId ArmId = ESwarmPartId::LeftArm;
+	const FVector TorsoPositions[] = {FVector::ZeroVector, FVector(100.0, 0.0, 0.0)};
+	const FVector ArmPositions[] = {FVector::ZeroVector};
+	const FSwarmPartPlacement GapPlacements[] = {{TorsoId, TorsoPositions}, {ArmId, ArmPositions}};
+	if (TestTrue(TEXT("Regenerate the test form"), Boss->GenerateInitialParts())
+		&& TestTrue(TEXT("Initialize particles on both sides of the gap"), Boss->InitializeParticles(GapPlacements, ParticleRadius)))
+	{
+		const FVector Start = Boss->GetPartInstances(TorsoId)->GetComponentLocation();
+		const FTransform& ArmToWorld = Boss->GetPartInstances(ArmId)->GetComponentTransform();
+		const FVector Gap = Boss->GetJointWorldLocation(TorsoId, ArmId);
+		const FVector TowardArm = (Gap - Start).GetSafeNormal();
+		constexpr float Speed = 1000.0f;
+		ASwarmProjectile* GapShot = World->SpawnActor<ASwarmProjectile>(Start, FRotator::ZeroRotator);
+		if (TestNotNull(TEXT("Gap projectile"), GapShot))
+		{
+			GapShot->Launch(TowardArm, Speed, ProjectileRadius, Boss);
+			GapShot->Advance(0.01f);
+			TestEqual(TEXT("First hit opens the damage window"), Boss->GetOpenDamageWindowCount(), 1);
+			TestEqual(TEXT("First hit removes only the torso particle"), GapShot->GetTotalRemovedCount(), 1);
 
+			GapShot->Advance(FVector::Distance(GapShot->GetActorLocation(), Gap) / Speed);
+			TestEqual(TEXT("An empty gap removes nothing"), GapShot->GetTotalRemovedCount(), 1);
+			TestEqual(TEXT("An empty gap keeps the damage window open"), Boss->GetOpenDamageWindowCount(), 1);
+
+			const int32 ArmParticleId = UE_ARRAY_COUNT(TorsoPositions);
+			TestTrue(TEXT("Send the arm particle into the gap"),
+				Boss->AssignParticleTarget(ArmParticleId, ArmToWorld.InverseTransformPosition(Gap)));
+			Boss->Tick(5.0f);
+			TestTrue(TEXT("An open window defers rebalance while the arm particle moves"), Boss->IsRebalancePending());
+			GapShot->Advance(0.01f);
+			TestEqual(TEXT("A particle outside its arm shape is hit in the gap"), GapShot->GetTotalRemovedCount(), 2);
+			TestFalse(TEXT("Gap hit deactivates the arm particle"), Boss->GetParticles()[ArmParticleId].bActive);
+
+			GapShot->Advance(1.0f);
+			TestEqual(TEXT("Leaving the swarm closes the damage window"), Boss->GetOpenDamageWindowCount(), 0);
+			TestTrue(TEXT("The closed window leaves rebalance pending until the manager ticks"), Boss->IsRebalancePending());
+			Boss->Tick(0.0f);
+			TestFalse(TEXT("Next manager tick processes the pending rebalance"), Boss->IsRebalancePending());
+		}
+	}
+
+	// 보스 참조가 없어도 WorldStatic 벽에 닿으면 멈추고 사라진다.
 	const FVector WallLocation = TorsoCenter + FVector(0.0, 0.0, 5000.0);
 	AStaticMeshActor* Wall = World->SpawnActor<AStaticMeshActor>(WallLocation, FRotator::ZeroRotator);
 	UStaticMesh* CubeMesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
@@ -2057,19 +2370,60 @@ bool FSwarmProjectileTest::RunTest(const FString& Parameters)
 
 		if (TestNotNull(TEXT("Wall projectile"), WallShot))
 		{
-			WallShot->Launch(Direction, 6000.0f, ProjectileRadius);
+			WallShot->Launch(Direction, 6000.0f, ProjectileRadius, nullptr);
 			TestTrue(TEXT("Projectile stops at a wall"), WallShot->Advance(0.1f));
 			TestTrue(TEXT("Projectile is destroyed at the wall"), !IsValid(WallShot) || WallShot->IsActorBeingDestroyed());
 		}
 	}
 
-	// 위쪽 빈 공간으로 쏘면 아무것도 닿지 않고 이동 거리만큼 앞으로 간다.
+	// 같은 틱에 WorldDynamic 벽과 군체를 만나는 경로다. 몸통 X=150에 벽 앞면이 있고 탄 중심은 X=135에서 멈춘다.
+	// 0, 1번은 같은 셀의 벽 앞 구체다. 2번은 벽 뒤, 3번은 벽 표면 접촉점을 선분 끝으로 쓰면 잘못 맞는 위치다.
+	const FVector NearWallPositions[] =
+	{
+		FVector(105.0, 0.0, 0.0),
+		FVector(128.0, 0.0, 0.0),
+		FVector(261.0, 0.0, 0.0),
+		FVector(148.0, 23.0, 0.0)
+	};
+	const FSwarmPartPlacement NearWallPlacements[] = {{TorsoId, NearWallPositions}, {ArmId, {}}};
+	if (CubeMesh && TestTrue(TEXT("Initialize particles before and behind the wall"),
+		Boss->InitializeParticles(NearWallPlacements, ParticleRadius)))
+	{
+		const FVector Center = Boss->GetPartInstances(TorsoId)->GetComponentLocation();
+		AStaticMeshActor* NearWall = World->SpawnActor<AStaticMeshActor>(Center + Direction * 200.0, FRotator::ZeroRotator);
+		if (TestNotNull(TEXT("Wall within the swarm path"), NearWall))
+		{
+			UStaticMeshComponent* WallMesh = NearWall->GetStaticMeshComponent();
+			WallMesh->SetMobility(EComponentMobility::Movable);
+			WallMesh->SetStaticMesh(CubeMesh);
+			WallMesh->SetCollisionProfileName(UCollisionProfile::BlockAllDynamic_ProfileName);
+
+			ASwarmProjectile* ClippedShot = World->SpawnActor<ASwarmProjectile>(Center, FRotator::ZeroRotator);
+			if (TestNotNull(TEXT("Clipped projectile"), ClippedShot))
+			{
+				ClippedShot->Launch(Direction, 6000.0f, ProjectileRadius, Boss);
+				TestTrue(TEXT("Shot stops at the dynamic wall in the same tick"), ClippedShot->Advance(0.1f));
+				TestEqual(TEXT("One tick removes both particles in the same cell"), ClippedShot->GetTotalRemovedCount(), 2);
+				const TArray<FSwarmParticle>& Particles = Boss->GetParticles();
+				TestFalse(TEXT("First particle before the wall is removed"), Particles[0].bActive);
+				TestFalse(TEXT("Second particle before the wall is still removed after swap"), Particles[1].bActive);
+				TestTrue(TEXT("Particle immediately behind the wall survives"), Particles[2].bActive);
+				TestTrue(TEXT("The clipped path ends at the projectile center"), Particles[3].bActive);
+				TestTrue(TEXT("Projectile center stops one radius from the wall"),
+					ClippedShot->GetActorLocation().Equals(Center + Direction * 135.0, 1.0));
+				TestEqual(TEXT("Wall destruction closes the damage window"), Boss->GetOpenDamageWindowCount(), 0);
+			}
+		}
+	}
+
+	// 보스가 먼저 파괴되어 약한 참조가 만료되어도 빈 공간에서는 이동을 계속한다.
 	ASwarmProjectile* Miss = World->SpawnActor<ASwarmProjectile>(TorsoCenter + FVector(3000.0, 0.0, 0.0), FRotator::ZeroRotator);
 
 	if (TestNotNull(TEXT("Missing projectile"), Miss))
 	{
 		const FVector Start = Miss->GetActorLocation();
-		Miss->Launch(FVector(0.0, 1.0, 0.0), 6000.0f, ProjectileRadius);
+		Miss->Launch(FVector(0.0, 1.0, 0.0), 6000.0f, ProjectileRadius, Boss);
+		Boss->Destroy();
 		TestFalse(TEXT("Projectile into empty space does not stop"), Miss->Advance(0.1f));
 		TestEqual(TEXT("Projectile into empty space removes nothing"), Miss->GetTotalRemovedCount(), 0);
 		TestTrue(TEXT("Projectile moves along its velocity"),
@@ -2515,11 +2869,11 @@ bool FSwarmAutoRebalanceTest::RunTest(const FString& Parameters)
 	// 가까운 목표끼리 짝지으면 구체 간격(22cm) 근처에 머문다. 여유를 두고 간격의 2배를 상한으로 본다.
 	TestTrue(TEXT("Nearest assignment keeps torso moves short"), TorsoAverageMove < 44.0);
 
-	// 구체 보간이 아직 끝나지 않은 프레임에도 Sweep이 실제 ISM 중심에서 해당 인스턴스를 찾아야 한다.
-	FCollisionObjectQueryParams ObjectQuery;
-	ObjectQuery.AddObjectTypesToQuery(ECC_GameTraceChannel3);
-	for (const FSwarmParticle& Particle : Boss->GetParticles())
+	// 구체 보간이 끝나기 전에도 실제 ISM 중심에서 올바른 ParticleId를 찾을 수 있어야 한다.
+	const TArray<FSwarmParticle>& MovingParticles = Boss->GetParticles();
+	for (int32 ParticleId = 0; ParticleId < MovingParticles.Num(); ++ParticleId)
 	{
+		const FSwarmParticle& Particle = MovingParticles[ParticleId];
 		if (!Particle.bActive)
 		{
 			continue;
@@ -2534,19 +2888,10 @@ bool FSwarmAutoRebalanceTest::RunTest(const FString& Parameters)
 		}
 
 		const FVector Center = InstanceWorld.GetLocation();
-		const FBodyInstance* Body = Instances->GetBodyInstance(NAME_None, /*bGetWelded=*/false, Particle.InstanceIndex);
-		TestTrue(TEXT("Collision body matches the applied position"),
-			Body && Body->GetUnrealWorldTransform().GetLocation().Equals(Center, 0.01));
-
-		TArray<FHitResult> Hits;
-		const FVector Offset(15.0, 0.0, 0.0);
-		World->SweepMultiByObjectType(Hits, Center - Offset, Center + Offset, FQuat::Identity, ObjectQuery,
-			FCollisionShape::MakeSphere(0.5f));
-		TestTrue(TEXT("Sweep finds the particle at its applied position"),
-			Hits.ContainsByPredicate([&](const FHitResult& Hit)
-			{
-				return Hit.GetComponent() == Instances && Hit.Item == Particle.InstanceIndex;
-			}));
+		TestTrue(TEXT("Store and ISM agree on the applied center"),
+			Instances->GetComponentTransform().TransformPosition(Particle.LocalPosition).Equals(Center, 0.01));
+		TestTrue(TEXT("Grid finds the particle at its applied position"),
+			Boss->FindHitParticleIds(Center, Center, 0.0).Contains(ParticleId));
 	}
 
 	// 이동 중 피해 구간 없이 지워도 다음 Tick에 재분배한다.

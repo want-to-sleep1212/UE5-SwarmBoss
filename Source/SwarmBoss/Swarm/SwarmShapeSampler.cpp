@@ -8,18 +8,12 @@
 
 #include "SwarmShapeSampler.h"
 
+#include "Swarm/SwarmGridCoordinates.h"
 #include "HAL/PlatformTime.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 namespace
 {
-	// 공간을 한 변이 CellSize인 정육면체로 나누었을 때 Point가 들어가는 셀의 X·Y·Z 정수 번호를 반환한다.
-	FIntVector CellFor(const FVector& Point, double CellSize)
-	{
-		return FIntVector(FMath::FloorToInt(Point.X / CellSize),
-			FMath::FloorToInt(Point.Y / CellSize), FMath::FloorToInt(Point.Z / CellSize));
-	}
-
 	// Random을 사용해 길이가 1인 무작위 방향 벡터를 반환한다. 구면의 특정 방향에 치우치지 않게 뽑는다.
 	FVector RandomDirection(FRandomStream& Random)
 	{
@@ -46,7 +40,7 @@ namespace
 		{
 			const int32 Index = Points.Add(Point);
 			Active.Add(Index);
-			Grid.FindOrAdd(CellFor(Point, Distance)).Add(Index);
+			Grid.FindOrAdd(SwarmGrid::ToCell(Point, Distance)).Add(Index);
 		};
 
 		FVector First;
@@ -83,7 +77,7 @@ namespace
 					continue;
 				}
 
-				const FIntVector Cell = CellFor(Candidate, Distance);
+				const FIntVector Cell = SwarmGrid::ToCell(Candidate, Distance);
 				bool bSeparated = true;
 				for (int32 X = -1; X <= 1 && bSeparated; ++X)
 				for (int32 Y = -1; Y <= 1 && bSeparated; ++Y)

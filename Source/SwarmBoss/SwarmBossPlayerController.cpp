@@ -114,7 +114,7 @@ bool ASwarmBossPlayerController::ShouldUseTouchControls() const
 }
 
 // 쿨타임이 지났으면 플레이어 카메라 위치에서 MuzzleOffset만큼 앞에 관통 구체 투사체를 만들고 카메라 정면으로 발사한다.
-// 쿨타임 중이면 아무것도 하지 않는다. 피격 판정과 구체 제거는 투사체(ASwarmProjectile)가 맡는다.
+// 현재 월드의 첫 유효 군체 보스를 투사체에 넘긴다. 보스가 없어도 발사한다.
 void ASwarmBossPlayerController::TryFireProjectile()
 {
 	UWorld* World = GetWorld();
@@ -146,7 +146,17 @@ void ASwarmBossPlayerController::TryFireProjectile()
 
 	if (Projectile)
 	{
-		Projectile->Launch(Direction, ProjectileSpeed, ProjectileRadius);
+		ASwarmBossManager* TargetBoss = nullptr;
+		for (TActorIterator<ASwarmBossManager> Boss(World); Boss; ++Boss)
+		{
+			if (IsValid(*Boss))
+			{
+				TargetBoss = *Boss;
+				break;
+			}
+		}
+
+		Projectile->Launch(Direction, ProjectileSpeed, ProjectileRadius, TargetBoss);
 		LastFireTime = Now;
 	}
 }

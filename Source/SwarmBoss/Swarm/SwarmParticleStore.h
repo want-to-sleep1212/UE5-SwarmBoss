@@ -19,11 +19,18 @@ struct FSwarmParticle
 	ESwarmPartId PartId = ESwarmPartId::Preview;
 };
 
+// 한 부위 ISM의 로컬 공간에 있는 셀별 ParticleId와 지금까지 등록된 중심의 경계다.
+struct FSwarmPartHitGrid
+{
+	TMap<FIntVector, TArray<int32>> Cells;
+	FBox LocalCenterBounds{ForceInit};
+};
+
 /** 군체 개체의 상태를 소유한다. 배열의 슬롯 번호가 개체 ID다. */
 class FSwarmParticleStore
 {
 public:
-	void Reset(int32 ExpectedParticleCount = 0);
+	void Reset(int32 ExpectedParticleCount, double InHitGridCellSize);
 
 	// PartId 도형의 LocalPositions를 Particles 배열 끝에 추가하고, 첫 번째 추가 원소의 배열 인덱스(ParticleId)를 반환한다.
 	int32 AddParticles(ESwarmPartId PartId, TConstArrayView<FVector> LocalPositions);
@@ -42,7 +49,18 @@ public:
 	// 현재 활성 상태인 구체의 수를 반환한다.
 	int32 GetActiveParticleCount() const { return ActiveParticleCount; }
 
+	// 부위 ISM 로컬 공간에서 셀 한 변의 길이(cm)를 반환한다.
+	double GetHitGridCellSize() const { return HitGridCellSize; }
+
+	// PartId 부위의 셀과 중심 경계를 반환한다. 초기화 이후 등록된 구체가 없는 부위는 nullptr를 반환한다.
+	const FSwarmPartHitGrid* FindPartHitGrid(ESwarmPartId PartId) const { return PartHitGrids.Find(PartId); }
+
 private:
+	void RegisterParticleInHitGrid(int32 ParticleId, const FSwarmParticle& Particle);
+	static void RemoveParticleFromCell(FSwarmPartHitGrid& Grid, const FIntVector& Cell, int32 ParticleId);
+
 	TArray<FSwarmParticle> Particles;
+	TMap<ESwarmPartId, FSwarmPartHitGrid> PartHitGrids;
+	double HitGridCellSize = 0.0;
 	int32 ActiveParticleCount = 0;
 };
