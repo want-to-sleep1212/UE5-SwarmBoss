@@ -1,19 +1,11 @@
 #include "Swarm/SwarmTargetAssigner.h"
 
+#include "Swarm/SwarmGridCoordinates.h"
 #include "HAL/PlatformTime.h"
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 
 namespace
 {
-	// 부위 로컬 좌표를 CellSize 간격의 격자 칸 번호로 바꾼다. 음수 좌표도 칸 경계에서 내림한다.
-	FIntVector ToCell(const FVector& Position, double CellSize)
-	{
-		return FIntVector(
-			FMath::FloorToInt32(Position.X / CellSize),
-			FMath::FloorToInt32(Position.Y / CellSize),
-			FMath::FloorToInt32(Position.Z / CellSize));
-	}
-
 	// 부위 로컬 좌표의 구체 시작점 또는 목표점을 격자에 담는다.
 	class FPointGrid
 	{
@@ -29,7 +21,7 @@ namespace
 
 			for (int32 Index = 0; Index < Points.Num(); ++Index)
 			{
-				const FIntVector Cell = ToCell(Points[Index], CellSize);
+				const FIntVector Cell = SwarmGrid::ToCell(Points[Index], CellSize);
 				Cells.FindOrAdd(Cell).Add(Index);
 				MinCell = FIntVector(FMath::Min(MinCell.X, Cell.X), FMath::Min(MinCell.Y, Cell.Y), FMath::Min(MinCell.Z, Cell.Z));
 				MaxCell = FIntVector(FMath::Max(MaxCell.X, Cell.X), FMath::Max(MaxCell.Y, Cell.Y), FMath::Max(MaxCell.Z, Cell.Z));
@@ -40,7 +32,7 @@ namespace
 		// 같은 거리에서는 인덱스가 작은 구체를 고르며, 마지막으로 방문한 겹과 직접 비교 여부를 Stats에 기록한다.
 		int32 TakeNearest(const FVector& Point, FSwarmAssignStats& Stats)
 		{
-			const FIntVector Center = ToCell(Point, CellSize);
+			const FIntVector Center = SwarmGrid::ToCell(Point, CellSize);
 			int32 BestIndex = INDEX_NONE;
 			double BestDistSquared = TNumericLimits<double>::Max();
 
@@ -138,7 +130,7 @@ namespace
 			++Stats.SearchRingCounts[FMath::Min(Ring, 3)];
 			Stats.MaxSearchRing = FMath::Max(Stats.MaxSearchRing, Ring);
 
-			const FIntVector BestCell = ToCell(Points[BestIndex], CellSize);
+			const FIntVector BestCell = SwarmGrid::ToCell(Points[BestIndex], CellSize);
 			TArray<int32>& CellPoints = Cells.FindChecked(BestCell);
 			CellPoints.RemoveSingleSwap(BestIndex, EAllowShrinking::No);
 			if (CellPoints.IsEmpty())
@@ -157,8 +149,8 @@ namespace
 		{
 			const uint64 CollectStart = FPlatformTime::Cycles64();
 			Out.Reset();
-			const FIntVector Lo = ToCell(Point - FVector(Radius), CellSize);
-			const FIntVector Hi = ToCell(Point + FVector(Radius), CellSize);
+			const FIntVector Lo = SwarmGrid::ToCell(Point - FVector(Radius), CellSize);
+			const FIntVector Hi = SwarmGrid::ToCell(Point + FVector(Radius), CellSize);
 			const double RadiusSquared = Radius * Radius;
 			TArray<TPair<double, int32>> Found;
 

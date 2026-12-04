@@ -1,7 +1,6 @@
 #include "SwarmBossManager.h"
 #include "SwarmBossAnimationComponent.h"
 #include "SwarmBossCameraManager.h"
-#include "SwarmPartInstances.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
@@ -11,6 +10,7 @@
 #include "GameFramework/PlayerController.h"
 #include "Boss/SwarmFormDefinition.h"
 #include "Boss/SwarmTransferPlanner.h"
+#include "Swarm/SwarmGridCoordinates.h"
 #include "Swarm/SwarmShapeSampler.h"
 #include "Swarm/SwarmTargetAssigner.h"
 #include "HAL/PlatformTime.h"
@@ -21,6 +21,9 @@ DEFINE_LOG_CATEGORY_STATIC(LogSwarmBossManager, Log, All);
 
 namespace
 {
+	// 피격 격자의 셀 크기를 정할 때만 사용하는 기준 투사체 반지름(cm).
+	constexpr double ReferenceProjectileRadius = 15.0;
+
 	// TotalCount를 Definition.Parts의 AllocationWeight 비율로 나눈 부위별 구체 수를 반환한다.
 	// 각 부위는 TotalCount × 가중치 / 가중치 합을 정수로 버림한 수를 받고, 버림으로 남은 수는 RemainderPartId 부위에 더한다.
 	// 가중치 합이 0보다 크고 RemainderPartId가 Parts 안에 있다는 검증을 마친 데이터만 전달해야 한다.
@@ -251,7 +254,7 @@ UInstancedStaticMeshComponent* ASwarmBossManager::GetPartInstances(ESwarmPartId 
 
 // Definition의 부위 목록과 Parts의 ISM 구성을 일치시킨다.
 // 목록에 없는 부위의 ISM은 파괴하고 Parts에서 제거하며, 목록에 새로 생긴 부위는 루트에 붙인 ISM을 만들어 등록한다.
-// 투사체는 Sweep으로 구체를 찾으므로 새 부위 ISM의 충돌 조회를 유지하고 겹침 이벤트 생성만 끈다.
+// 새 부위 ISM은 렌더링에 사용하며 등록하기 전에 충돌과 겹침 이벤트를 끈다.
 // 이미 있는 부위의 ISM은 재사용한다. 인스턴스와 대응표는 비우지 않으므로 호출 직후 InitializeParticles()로 다시 채워야 한다.
 void ASwarmBossManager::SyncPartInstances(const USwarmFormDefinition& Definition)
 {
@@ -292,16 +295,16 @@ void ASwarmBossManager::SyncPartInstances(const USwarmFormDefinition& Definition
 
 		if (StaticFindObjectFast(nullptr, this, ComponentName))
 		{
-			ComponentName = MakeUniqueObjectName(this, USwarmPartInstances::StaticClass(), ComponentName);
+			ComponentName = MakeUniqueObjectName(this, UInstancedStaticMeshComponent::StaticClass(), ComponentName);
 		}
 
-		USwarmPartInstances* Instances = NewObject<USwarmPartInstances>(this, ComponentName);
+		UInstancedStaticMeshComponent* Instances = NewObject<UInstancedStaticMeshComponent>(this, ComponentName);
 
 		Instances->SetupAttachment(GetRootComponent());
 		Instances->SetMobility(EComponentMobility::Movable);
 		Instances->SetCanEverAffectNavigation(false);
 		Instances->SetGenerateOverlapEvents(false);
-		Instances->SetCollisionProfileName(TEXT("SwarmSpherePreset"));
+		Instances->SetCollisionProfileName(TEXT("NoCollision"));
 		Instances->SetStaticMesh(SphereMesh);
 		Instances->RegisterComponent();
 		AddInstanceComponent(Instances);
@@ -519,19 +522,10 @@ bool ASwarmBossManager::CalculateJumpLandingLocation(const FVector& TargetLocati
 	return true;
 }
 
-// 저장된 도형 크기와 부모 부위 기준 Transform을 각 ISM에 적용한다.
-// bDeferBodyTransforms가 true이면 부모에서 자식으로 전파되는 콜백까지 물리 갱신을 보류한 횟수를 반환한다.
-int32 ASwarmBossManager::ApplyPartTransforms(const FRebalancePlacement& Placement, bool bDeferBodyTransforms)
+// Placement에 기록된 반크기로 부위 데이터를 갱신하고, 부모 부위 기준의 최종 위치와 회전을 각 ISM에 적용한다.
+void ASwarmBossManager::ApplyPartTransforms(const FRebalancePlacement& Placement)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_ApplyPlacement);
-
-	if (bDeferBodyTransforms)
-	{
-		for (const TPair<ESwarmPartId, FSwarmPart>& Pair : Parts)
-		{
-			CastChecked<USwarmPartInstances>(Pair.Value.Instances.Get())->SetDeferBodyTransforms(true);
-		}
-	}
 
 	for (TPair<ESwarmPartId, FSwarmPart>& Pair : Parts)
 	{
@@ -544,17 +538,6 @@ int32 ASwarmBossManager::ApplyPartTransforms(const FRebalancePlacement& Placemen
 		const FTransform& Relative = Placement.RelativeTransforms.FindChecked(Pair.Key);
 		Part.Instances->SetRelativeLocationAndRotation(Relative.GetLocation(), Relative.GetRotation());
 	}
-
-	int32 DeferredComponentUpdates = 0;
-	if (bDeferBodyTransforms)
-	{
-		for (const TPair<ESwarmPartId, FSwarmPart>& Pair : Parts)
-		{
-			DeferredComponentUpdates += CastChecked<USwarmPartInstances>(Pair.Value.Instances.Get())->SetDeferBodyTransforms(false);
-		}
-	}
-
-	return DeferredComponentUpdates;
 }
 
 // 구체 상태를 ParticleId 순서로 복사한 뒤, 현재 월드 위치를 최종 소속 부위의 계획된 로컬 좌표로 환산한다.
@@ -565,8 +548,7 @@ bool ASwarmBossManager::PrepareRebalanceParticles(FRebalancePlacement& Placement
 	for (const TPair<ESwarmPartId, FSwarmPart>& Pair : Parts)
 	{
 		const FSwarmPart& Part = Pair.Value;
-		if (!IsValid(Part.Instances) || !Part.Instances->IsA<USwarmPartInstances>()
-			|| Part.Instances->GetInstanceCount() != Part.InstanceToParticle.Num())
+		if (!IsValid(Part.Instances) || Part.Instances->GetInstanceCount() != Part.InstanceToParticle.Num())
 		{
 			return false;
 		}
@@ -634,7 +616,7 @@ void ASwarmBossManager::ApplyPartPlacement(bool bPreserveParticleWorldPositions)
 	CalculatePartPlacement(Placement);
 	if (!bPreserveParticleWorldPositions)
 	{
-		ApplyPartTransforms(Placement, /*bDeferBodyTransforms=*/false);
+		ApplyPartTransforms(Placement);
 		return;
 	}
 
@@ -1159,7 +1141,7 @@ bool ASwarmBossManager::InitializeParticles(TConstArrayView<FSwarmPartPlacement>
 		TotalCount += Placement.LocalPositions.Num();
 	}
 
-	ResetParticles(TotalCount);
+	ResetParticles(TotalCount, ParticleRadius);
 
 	for (const FSwarmPartPlacement& Placement : Placements)
 	{
@@ -1171,7 +1153,7 @@ bool ASwarmBossManager::InitializeParticles(TConstArrayView<FSwarmPartPlacement>
 
 // Placement의 로컬 좌표마다 해당 도형의 메시 인스턴스와 Particles 배열 원소를 추가한다.
 // 구체에는 InstanceIndex를, 도형의 InstanceToParticle 배열에는 ParticleId를 기록한다.
-// 이 연결로 구체를 이동시킬 인스턴스와 피격 인스턴스가 가리키는 구체를 서로 찾을 수 있다.
+// 재사용한 ISM에도 충돌을 끈 상태를 적용한 뒤 인스턴스를 추가한다.
 void ASwarmBossManager::AddPartParticles(const FSwarmPartPlacement& Placement, double ParticleRadius)
 {
 	FSwarmPart& Part = Parts.FindChecked(Placement.PartId);
@@ -1188,7 +1170,7 @@ void ASwarmBossManager::AddPartParticles(const FSwarmPartPlacement& Placement, d
 		Transforms.Emplace(FQuat::Identity, Point, ParticleScale);
 	}
 
-	Instances->SetCollisionProfileName(TEXT("SwarmSpherePreset"));
+	Instances->SetCollisionProfileName(TEXT("NoCollision"));
 	Instances->SetRemoveSwap();
 
 	const TArray<int32> NewInstanceIndices = Instances->AddInstances(
@@ -1213,12 +1195,14 @@ void ASwarmBossManager::AddPartParticles(const FSwarmPartPlacement& Placement, d
 }
 
 // 구체 이동·재분배 대기를 지우고 각 ISM과 InstanceToParticle 배열을 비운다. Play 중인 보스의 방향 추적 Tick은 유지한다.
-// 중앙 Particles 배열도 비우고 ExpectedParticleCount개를 담을 용량을 확보한다.
-void ASwarmBossManager::ResetParticles(int32 ExpectedParticleCount)
+// 중앙 저장소와 피격 격자를 비우고 ExpectedParticleCount개를 위한 용량을 확보한다.
+// ParticleRadius는 초기 구체의 로컬 반지름(cm)이며, 기준 투사체 반지름과 합쳐 격자의 셀 크기를 정한다.
+void ASwarmBossManager::ResetParticles(int32 ExpectedParticleCount, double ParticleRadius)
 {
 	SetActorTickEnabled(HasActorBegunPlay() && !Parts.IsEmpty());
 	bRebalancePending = false;
 	bHasPendingParticleMovement = false;
+	ParticleMovementTiming = {};
 
 	for (TPair<ESwarmPartId, FSwarmPart>& Entry : Parts)
 	{
@@ -1232,7 +1216,8 @@ void ASwarmBossManager::ResetParticles(int32 ExpectedParticleCount)
 		Part.InstanceToParticle.Reset();
 	}
 
-	ParticleStore.Reset(ExpectedParticleCount);
+	const double HitGridCellSize = 2.0 * (ReferenceProjectileRadius + ParticleRadius);
+	ParticleStore.Reset(ExpectedParticleCount, HitGridCellSize);
 }
 
 // HitComponent와 같은 메시 컴포넌트를 가진 Parts 항목을 찾아 반환한다.
@@ -1250,33 +1235,25 @@ FSwarmPart* ASwarmBossManager::FindPartByComponent(const UPrimitiveComponent* Hi
 	return nullptr;
 }
 
-// 투사체 Sweep처럼 한 번에 여러 구체를 맞힌 결과에서 이 Manager의 구체를 모두 제거하고 제거한 수를 반환한다.
-// 먼저 맞은 (부위 ISM, 인스턴스 번호)를 ParticleId로 바꿔 모은 뒤 하나씩 제거한다. 교환 삭제로 다른 구체의 인스턴스 번호가
-// 바뀌므로, 인스턴스 번호를 미리 모아 두지 않고 제거할 때마다 ParticleId로 현재 번호를 다시 읽는다.
-// 다른 Actor·컴포넌트의 결과, 잘못된 인스턴스 번호, 같은 구체의 중복 결과는 건너뛴다.
-int32 ASwarmBossManager::RemoveHitInstances(TConstArrayView<FHitResult> Hits)
+// 조회가 끝난 뒤 Particles 배열의 인덱스인 ParticleIds로 활성 구체를 제거하고 실제 제거한 수를 반환한다.
+// 교환 삭제로 인스턴스 번호가 바뀔 수 있으므로 매번 구체의 현재 소속과 InstanceIndex를 읽는다.
+// 범위를 벗어나거나 이미 비활성인 ID는 건너뛴다.
+int32 ASwarmBossManager::RemoveHitParticles(TConstArrayView<int32> ParticleIds)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_RemoveHits);
-	TArray<int32> HitParticleIds;
-
-	for (const FHitResult& Hit : Hits)
-	{
-		const FSwarmPart* Part = Hit.GetActor() == this ? FindPartByComponent(Hit.GetComponent()) : nullptr;
-
-		if (Part && Part->InstanceToParticle.IsValidIndex(Hit.Item))
-		{
-			HitParticleIds.AddUnique(Part->InstanceToParticle[Hit.Item]);
-		}
-	}
-
+	const TArray<FSwarmParticle>& Particles = ParticleStore.GetParticles();
 	int32 RemovedCount = 0;
 
-	for (int32 ParticleId : HitParticleIds)
+	for (int32 ParticleId : ParticleIds)
 	{
-		const FSwarmParticle& Particle = ParticleStore.GetParticles()[ParticleId];
-		const FSwarmPart* Part = Parts.Find(Particle.PartId);
+		if (!Particles.IsValidIndex(ParticleId) || !Particles[ParticleId].bActive)
+		{
+			continue;
+		}
 
-		if (Particle.bActive && Part && RemoveInstance(Part->Instances, Particle.InstanceIndex))
+		const FSwarmParticle& Particle = Particles[ParticleId];
+		const FSwarmPart* Part = Parts.Find(Particle.PartId);
+		if (Part && RemoveInstance(Part->Instances, Particle.InstanceIndex))
 		{
 			++RemovedCount;
 		}
@@ -1329,12 +1306,6 @@ bool ASwarmBossManager::RemoveInstance(const UPrimitiveComponent* HitComponent, 
 	{
 		ParticleStore.SetInstanceIndex(LastParticleId, InstanceIndex);
 	}
-
-	// 관통 한 발에 수십 번 불리므로 기본 출력에서는 숨긴다(Verbose). 에디터 로그에 수십 줄씩 쓰는 비용도 프레임 튐에 더해진다.
-	UE_LOG(LogSwarmBossManager, Verbose,
-		TEXT("Removed Instance=%d Remaining=%d"),
-		InstanceIndex,
-		GetActiveParticleCount());
 
 	// 손실 자동 재분배는 여기서 바로 하지 않고 Tick으로 미룬다. 같은 프레임의 여러 제거와
 	// 피해 구간(관통 투사체 한 발 등)이 끝날 때까지의 제거를 한 번의 재분배로 묶기 위해서다.
@@ -1539,7 +1510,7 @@ bool ASwarmBossManager::RebalanceParts(ESwarmPartId FirstPartId, ESwarmPartId Se
 // 새 배치의 관절과 부위에 대한 전달·배정을 먼저 계산한다. 구체는 재배치 전 월드 위치를 출발점으로 사용한다.
 // 준비가 성공하면 DeltaTime만큼 이동한 위치로 적용한다. 직접 호출은 DeltaTime이 0이라 현재 월드 위치를 유지한다.
 // OutMovement가 있으면 실제 적용한 경우에만 이후 이동이 남았는지 기록한다.
-// 부위별 도미노 탐색의 단계별 시간과 방향 조건별 결과를 합산해 로그에 남긴다.
+// 재분배를 계획하고 적용하기까지 걸린 전체 시간을 한 줄로 기록한다.
 // 재구성 시간이 유효한 양수가 아니면 거부한다. 모든 부위가 이미 목표 개수이면 아무것도 바꾸지 않고 true를 반환한다.
 // 전달이 일부만 성공하면 성공한 변경은 유지하고 false를 반환한다.
 bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts,
@@ -1547,20 +1518,7 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_Rebalance);
 
-	// 단계별 소요 시간(ms). 성공하면 마지막에 한 줄로 남긴다. 프레임 튐의 원인을 찾기 위한 측정이다.
 	const double RebalanceStart = FPlatformTime::Seconds();
-	double AssignMs = 0.0;
-	auto MillisecondsSince = [](double Since) { return (FPlatformTime::Seconds() - Since) * 1000.0; };
-
-	// 도미노 단계별 시간과 배정 결과를 부위 전체에서 합산한다.
-	int32 AssignedParticles = 0;
-	double AssignMoveSum = 0.0;
-	double AssignMaxMove = 0.0;
-	int32 AssignGreedyLongMoves = 0;
-	int32 AssignLongMoves = 0;
-	int32 AssignRepairs = 0;
-	FSwarmAssignTimings AssignTimings;
-	FSwarmDominoPassStats DominoPasses[3];
 
 	if (!FMath::IsFinite(ReconstructionDuration) || ReconstructionDuration <= 0.0f || PartTargetCounts.Num() < 2)
 	{
@@ -1600,8 +1558,6 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		return true;
 	}
 
-	const double PlanStart = FPlatformTime::Seconds();
-
 	// 부위 트리 위에서 이웃 부위끼리만 넘기는 전달 계획을 만든다. 목록에 없는 부위는 개수를 바꾸지 않고 길목 역할만 한다.
 	TMap<ESwarmPartId, ESwarmPartId> Parents;
 	TMap<ESwarmPartId, int32> CurrentCounts;
@@ -1633,8 +1589,6 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		TouchedPartIds.Add(Shipment.Path[0]);
 		TouchedPartIds.Add(Shipment.Path.Last());
 	}
-	const double PlanMs = MillisecondsSince(PlanStart);
-
 	TArray<FSwarmSamplingResult> Results;
 	Results.SetNum(PartCount);
 	{
@@ -1676,11 +1630,8 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		}
 	}
 
-	const double PlacementStart = FPlatformTime::Seconds();
 	CalculatePartPlacement(Placement);
-	const double PlacementMs = MillisecondsSince(PlacementStart);
 
-	const double TransferStart = FPlatformTime::Seconds();
 	TSet<int32> MovedParticleIds;
 	TMap<int32, ESwarmPartId> Destinations;
 
@@ -1718,8 +1669,6 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		}
 	}
 
-	const double TransferMs = PlanMs + MillisecondsSince(TransferStart);
-
 	// 전달한 구체뿐 아니라 부위의 생존 구체 전체를 새 목표와 1:1로 짝지어 최종 배치가 겹치지 않게 한다.
 	// 목표마다 가까운 미배정 구체를 고르고 먼 이동은 도미노로 보정한다.
 	for (int32 Index = 0; Index < PartCount; ++Index)
@@ -1731,7 +1680,6 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 			continue;
 		}
 
-		const double AssignStart = FPlatformTime::Seconds();
 		const int32 TargetCount = PartTargetCounts[Index].Value;
 		const TArray<int32>& ParticleIds = PlannedMembers.FindOrAdd(PartId);
 
@@ -1766,9 +1714,8 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		AssignSettings.MaxLongMoveRepairs = MaxLongMoveRepairs;
 
 		TArray<int32> Assignment;
-		FSwarmAssignStats AssignStats;
 
-		if (!FSwarmTargetAssigner::Assign(Starts, Results[Index].Points, AssignSettings, Assignment, &AssignStats))
+		if (!FSwarmTargetAssigner::Assign(Starts, Results[Index].Points, AssignSettings, Assignment))
 		{
 			return false;
 		}
@@ -1779,58 +1726,19 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 			Particle.TargetLocalPosition = Results[Index].Points[Assignment[ParticleIndex]];
 			Particle.RemainingMoveTime = Particle.LocalPosition == Particle.TargetLocalPosition ? 0.0f : ReconstructionDuration;
 		}
-
-		AssignMs += MillisecondsSince(AssignStart);
-
-		AssignTimings.DominoMs += AssignStats.Timings.DominoMs;
-		AssignTimings.DominoSetupMs += AssignStats.Timings.DominoSetupMs;
-		AssignTimings.DominoCollectMs += AssignStats.Timings.DominoCollectMs;
-		AssignTimings.DominoSortAndStoreMs += AssignStats.Timings.DominoSortAndStoreMs;
-		AssignTimings.DominoBFSMs += AssignStats.Timings.DominoBFSMs;
-		AssignTimings.DominoApplyMs += AssignStats.Timings.DominoApplyMs;
-		AssignedParticles += TargetCount;
-		AssignMoveSum += AssignStats.AverageMove * TargetCount;
-		AssignMaxMove = FMath::Max(AssignMaxMove, AssignStats.MaxMove);
-		AssignGreedyLongMoves += AssignStats.GreedyLongMoves;
-		AssignLongMoves += AssignStats.LongMoves;
-		AssignRepairs += AssignStats.Repaired;
-
-		for (int32 Pass = 0; Pass < UE_ARRAY_COUNT(DominoPasses); ++Pass)
-		{
-			const FSwarmDominoPassStats& PartPass = AssignStats.DominoPasses[Pass];
-			DominoPasses[Pass].Searches += PartPass.Searches;
-			DominoPasses[Pass].Failures += PartPass.Failures;
-			DominoPasses[Pass].Expanded += PartPass.Expanded;
-			DominoPasses[Pass].RangeQueries += PartPass.RangeQueries;
-		}
 	}
 
-	const double PlanTotalMs = MillisecondsSince(RebalanceStart);
 	bool bApplied = false;
 	const bool bStillMoving = UpdateParticleMovement(DeltaTime, &Placement, &bApplied);
+	const double RebalanceMs = (FPlatformTime::Seconds() - RebalanceStart) * 1000.0;
 	if (OutMovement)
 	{
 		*OutMovement = bStillMoving;
 	}
 
 	UE_LOG(LogSwarmBossManager, Display,
-		TEXT("Rebalance timing %s: Total=%.2fms Prepare=%.2fms PlacementPlan=%.2fms TransferPlan=%.2fms Assign=%.2fms"),
-		*GetName(), MillisecondsSince(RebalanceStart), PlanTotalMs, PlacementMs, TransferMs, AssignMs);
-
-	UE_LOG(LogSwarmBossManager, Display,
-		TEXT("Domino timing %s: Total=%.3fms Setup=%.3fms Collect=%.3fms SortAndStore=%.3fms BFS=%.3fms Apply=%.3fms"),
-		*GetName(), AssignTimings.DominoMs, AssignTimings.DominoSetupMs, AssignTimings.DominoCollectMs,
-		AssignTimings.DominoSortAndStoreMs, AssignTimings.DominoBFSMs, AssignTimings.DominoApplyMs);
-
-	UE_LOG(LogSwarmBossManager, Display,
-		TEXT("Domino result %s: Particles=%d AvgMove=%.2fcm MaxMove=%.2fcm GreedyLong=%d Long=%d Repaired=%d ")
-		TEXT("Dot0.5[Tries=%d Failed=%d Expanded=%lld Queries=%d] Dot0[Tries=%d Failed=%d Expanded=%lld Queries=%d] ")
-		TEXT("Unrestricted[Tries=%d Failed=%d Expanded=%lld Queries=%d]"),
-		*GetName(), AssignedParticles, AssignedParticles > 0 ? AssignMoveSum / AssignedParticles : 0.0,
-		AssignMaxMove, AssignGreedyLongMoves, AssignLongMoves, AssignRepairs,
-		DominoPasses[0].Searches, DominoPasses[0].Failures, DominoPasses[0].Expanded, DominoPasses[0].RangeQueries,
-		DominoPasses[1].Searches, DominoPasses[1].Failures, DominoPasses[1].Expanded, DominoPasses[1].RangeQueries,
-		DominoPasses[2].Searches, DominoPasses[2].Failures, DominoPasses[2].Expanded, DominoPasses[2].RangeQueries);
+		TEXT("[SwarmPerf] 재분배 | %d개 생존 | %.3f ms | %s"),
+		GetActiveParticleCount(), RebalanceMs, bApplied ? TEXT("완료") : TEXT("적용 실패"));
 
 	return bApplied;
 }
@@ -1954,7 +1862,7 @@ bool ASwarmBossManager::AssignReconstructionTargets(const TArray<FVector>& Targe
 
 // DeltaTime초만큼 대기 중에는 플레이어 방향을 추적하고, 공격 중에는 공격 자세와 위치를 먼저 적용한다.
 // 피해 구간이 닫히면 손실을 재분배한다. 구체 이동이 대기 중이고 재분배에서 이미 이동시킨 프레임이 아니면 구체 배열을 갱신한다.
-// 공격·구체 이동·재분배 대기와 방향 추적이 모두 필요 없으면 Tick을 끈다.
+// 구체 이동이 끝나면 누적한 시간을 출력한다. 공격·이동·재분배 대기와 방향 추적이 모두 필요 없으면 Tick을 끈다.
 void ASwarmBossManager::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
@@ -1983,6 +1891,11 @@ void ASwarmBossManager::Tick(float DeltaTime)
 	if (!RebalanceMovement.IsSet() && bHasPendingParticleMovement)
 	{
 		UpdateParticleMovement(DeltaTime);
+	}
+
+	if (!bHasPendingParticleMovement && ParticleMovementTiming.Frames > 0)
+	{
+		LogParticleMovementTiming();
 	}
 
 	if (!bTracksPlayer && !AnimationComponent->IsPlaying() && !bHasPendingParticleMovement && !bRebalancePending)
@@ -2091,7 +2004,6 @@ bool ASwarmBossManager::ApplyPartPose(FSwarmPart& Part, const FQuat& Pose)
 		return false;
 	}
 
-	const double Start = FPlatformTime::Seconds();
 	Part.Pose = Pose.GetNormalized();
 	if (TorsoLeanDegrees != 0.0f && Part.Definition.ParentPartId == ESwarmPartId::Torso
 		&& (Part.Definition.PartId == ESwarmPartId::LeftLeg || Part.Definition.PartId == ESwarmPartId::RightLeg))
@@ -2106,8 +2018,6 @@ bool ASwarmBossManager::ApplyPartPose(FSwarmPart& Part, const FQuat& Pose)
 		Part.Instances->SetRelativeLocationAndRotation(Relative.GetLocation(), Relative.GetRotation());
 	}
 
-	UE_LOG(LogSwarmBossManager, Display, TEXT("Pose %s: %s Time=%.2fms"), *UEnum::GetValueAsString(Part.Definition.PartId),
-		*Part.Pose.Rotator().ToString(), (FPlatformTime::Seconds() - Start) * 1000.0);
 	return true;
 }
 
@@ -2133,12 +2043,91 @@ FBox ASwarmBossManager::GetSwarmBounds() const
 	return Bounds;
 }
 
+// 월드 선분 WorldStart~WorldEnd와 월드 반지름 ProjectileRadius(cm)로 피격된 활성 구체의 ParticleId를 찾는다.
+// 부위 ISM 로컬의 중심 경계와 셀로 후보를 좁힌 뒤, 현재 중심과 선분 사이의 월드 거리로 판정한다.
+// 구체 피격 반지름은 10cm이며, 결과 순서는 보장하지 않는다. 선분이 점이어도 조회하며 구체 상태는 바꾸지 않는다.
+TArray<int32> ASwarmBossManager::FindHitParticleIds(const FVector& WorldStart, const FVector& WorldEnd,
+	double ProjectileRadius) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_QueryHitGrid);
+	TArray<int32> HitParticleIds;
+	if (WorldStart.ContainsNaN() || WorldEnd.ContainsNaN() || !FMath::IsFinite(ProjectileRadius) || ProjectileRadius < 0.0)
+	{
+		return HitParticleIds;
+	}
+
+	constexpr double ParticleHitRadius = 10.0;
+	const double HitDistance = ProjectileRadius + ParticleHitRadius;
+	const double HitDistanceSquared = FMath::Square(HitDistance);
+	const double CellSize = ParticleStore.GetHitGridCellSize();
+	const TArray<FSwarmParticle>& Particles = ParticleStore.GetParticles();
+
+	for (const TPair<ESwarmPartId, FSwarmPart>& Pair : Parts)
+	{
+		const FSwarmPartHitGrid* Grid = ParticleStore.FindPartHitGrid(Pair.Key);
+		const UInstancedStaticMeshComponent* Instances = Pair.Value.Instances.Get();
+		if (!Grid || Grid->Cells.IsEmpty() || !IsValid(Instances))
+		{
+			continue;
+		}
+
+		const FTransform& PartToWorld = Instances->GetComponentTransform();
+		const FVector Scale = PartToWorld.GetScale3D().GetAbs();
+		if (Scale.GetMin() <= UE_SMALL_NUMBER)
+		{
+			continue;
+		}
+
+		const FVector LocalStart = PartToWorld.InverseTransformPosition(WorldStart);
+		const FVector LocalEnd = PartToWorld.InverseTransformPosition(WorldEnd);
+		// 월드에서의 피격 거리를 부위 로컬의 축별 여유 길이로 환산한다.
+		const FVector LocalExpansion = FVector(HitDistance) / Scale;
+		const FBox LocalSearchBounds(LocalStart.ComponentMin(LocalEnd) - LocalExpansion,
+			LocalStart.ComponentMax(LocalEnd) + LocalExpansion);
+		const FBox OverlapBounds = LocalSearchBounds.Overlap(Grid->LocalCenterBounds);
+		if (!OverlapBounds.IsValid)
+		{
+			continue;
+		}
+
+		const FIntVector MinCell = SwarmGrid::ToCell(OverlapBounds.Min, CellSize);
+		const FIntVector MaxCell = SwarmGrid::ToCell(OverlapBounds.Max, CellSize);
+		for (int32 X = MinCell.X; X <= MaxCell.X; ++X)
+		{
+			for (int32 Y = MinCell.Y; Y <= MaxCell.Y; ++Y)
+			{
+				for (int32 Z = MinCell.Z; Z <= MaxCell.Z; ++Z)
+				{
+					const TArray<int32>* CellParticleIds = Grid->Cells.Find(FIntVector(X, Y, Z));
+					if (!CellParticleIds)
+					{
+						continue;
+					}
+
+					for (int32 ParticleId : *CellParticleIds)
+					{
+						const FVector WorldCenter = PartToWorld.TransformPosition(Particles[ParticleId].LocalPosition);
+						const FVector ClosestPoint = FMath::ClosestPointOnSegment(WorldCenter, WorldStart, WorldEnd);
+						if (FVector::DistSquared(WorldCenter, ClosestPoint) <= HitDistanceSquared)
+						{
+							HitParticleIds.Add(ParticleId);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return HitParticleIds;
+}
+
 // 시간 지정 구체는 남은 거리가 남은 시간의 제곱에 비례하도록 이동해 초반에 빠르고 끝에서 느려진다.
 // 현재 대비 다음 프레임의 남은 시간 비율을 제곱하므로, 시작 위치를 별도 저장하지 않아도 같은 이차 감속 곡선을 따른다.
 // 시간 지정이 없으면 초당 200cm로 이동한다. 도착 프레임에는 목표에 정확히 맞춰 초과 이동을 막는다.
 // ISM 갱신이 성공한 경우에만 중앙 데이터의 현재 위치와 남은 시간을 함께 갱신한다.
 // 성공적으로 갱신한 구체 중 아직 목표에 도착하지 않은 구체가 있으면 true를 반환한다.
-// Placement가 있으면 부위 Transform 전파의 바디 갱신을 보류하고, 인스턴스마다 최종 좌표만 적용한다.
+// Placement가 있으면 부위 Transform을 먼저 적용한 뒤, 각 구체의 최종 로컬 좌표를 해당 ISM에 반영한다.
+// Placement 없이 구체만 이동한 프레임의 전체 갱신 시간을 누적한다.
 // OutApplied는 모든 최종 적용에 성공했는지 받는다. 부위 전달에 실패하면 출발지에 남겨 월드 위치를 동기화한다.
 bool ASwarmBossManager::UpdateParticleMovement(float DeltaTime, const FRebalancePlacement* Placement, bool* OutApplied)
 {
@@ -2147,19 +2136,13 @@ bool ASwarmBossManager::UpdateParticleMovement(float DeltaTime, const FRebalance
 	TArray<UInstancedStaticMeshComponent*, TInlineAllocator<16>> ChangedInstances;
 	bool bHasMovingParticles = false;
 	bool bApplied = true;
-	int32 DeferredComponentUpdates = 0;
-	int32 UpdatedInstances = 0;
-	int32 TransferredInstances = 0;
-	double PlacementSeconds = 0.0;
+	const bool bMeasureMovement = !Placement && UE_LOG_ACTIVE(LogSwarmBossManager, Display);
+	const uint64 MovementStart = bMeasureMovement ? FPlatformTime::Cycles64() : 0;
 
 	if (Placement)
 	{
-		const double PlacementStart = FPlatformTime::Seconds();
-		DeferredComponentUpdates = ApplyPartTransforms(*Placement, /*bDeferBodyTransforms=*/true);
-		PlacementSeconds = FPlatformTime::Seconds() - PlacementStart;
+		ApplyPartTransforms(*Placement);
 	}
-
-	const double SyncStart = Placement ? FPlatformTime::Seconds() : 0.0;
 
 	const TArray<FSwarmParticle>& Particles = ParticleStore.GetParticles();
 
@@ -2242,7 +2225,6 @@ bool ASwarmBossManager::UpdateParticleMovement(float DeltaTime, const FRebalance
 			{
 				ParticleStore.UpdateMovementProgress(ParticleId, NextPosition, RemainingMoveTime);
 				bHasMovingParticles |= NextPosition != Particle.TargetLocalPosition;
-				++TransferredInstances;
 				continue;
 			}
 
@@ -2273,7 +2255,6 @@ bool ASwarmBossManager::UpdateParticleMovement(float DeltaTime, const FRebalance
 			ParticleStore.UpdateMovementProgress(ParticleId, NextPosition, RemainingMoveTime);
 			ChangedInstances.AddUnique(Instances);
 			bHasMovingParticles |= NextPosition != Target;
-			++UpdatedInstances;
 		}
 		else
 		{
@@ -2287,17 +2268,14 @@ bool ASwarmBossManager::UpdateParticleMovement(float DeltaTime, const FRebalance
 	}
 
 	bHasPendingParticleMovement = bHasMovingParticles;
-	if (Placement)
+	if (Placement && bHasPendingParticleMovement)
 	{
-		if (bHasPendingParticleMovement)
-		{
-			SetActorTickEnabled(true);
-		}
+		SetActorTickEnabled(true);
+	}
 
-		UE_LOG(LogSwarmBossManager, Display,
-			TEXT("Placement sync %s: Placement=%.3fms FinalSync=%.3fms DeferredComponentUpdates=%d UpdatedInstances=%d TransferredInstances=%d Applied=%d"),
-			*GetName(), PlacementSeconds * 1000.0, (FPlatformTime::Seconds() - SyncStart) * 1000.0,
-			DeferredComponentUpdates, UpdatedInstances, TransferredInstances, bApplied ? 1 : 0);
+	if (bMeasureMovement && !ChangedInstances.IsEmpty())
+	{
+		RecordParticleMovementTiming(FPlatformTime::Cycles64() - MovementStart);
 	}
 
 	if (OutApplied)
@@ -2305,4 +2283,26 @@ bool ASwarmBossManager::UpdateParticleMovement(float DeltaTime, const FRebalance
 		*OutApplied = bApplied;
 	}
 	return bHasMovingParticles;
+}
+
+// 이번 이동 프레임의 전체 갱신 시간(TotalCycles)을 CPU 사이클 단위로 누적하고 최댓값을 기록한다.
+// 부위 재배치나 구체 이전을 적용하는 프레임은 호출 측에서 제외한다.
+void ASwarmBossManager::RecordParticleMovementTiming(uint64 TotalCycles)
+{
+	FParticleMovementTiming& Timing = ParticleMovementTiming;
+	++Timing.Frames;
+	Timing.TotalCycles += TotalCycles;
+	Timing.PeakCycles = FMath::Max(Timing.PeakCycles, TotalCycles);
+}
+
+// 구체 이동이 끝나면 누적한 이동 프레임 수와 전체 갱신의 프레임당 평균·최대 시간(ms)을 출력한 뒤 값을 비운다.
+void ASwarmBossManager::LogParticleMovementTiming()
+{
+	const FParticleMovementTiming& Timing = ParticleMovementTiming;
+	UE_LOG(LogSwarmBossManager, Display,
+		TEXT("[SwarmPerf] 구체 이동 | %d프레임 | 프레임 평균 %.3f ms | 프레임 최대 %.3f ms"),
+		Timing.Frames, FPlatformTime::ToMilliseconds64(Timing.TotalCycles) / Timing.Frames,
+		FPlatformTime::ToMilliseconds64(Timing.PeakCycles));
+
+	ParticleMovementTiming = {};
 }
