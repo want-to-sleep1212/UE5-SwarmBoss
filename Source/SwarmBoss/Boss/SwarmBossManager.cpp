@@ -2,6 +2,7 @@
 #include "SwarmBossAnimationComponent.h"
 #include "SwarmBossCameraManager.h"
 
+#include "Async/ParallelFor.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
 #include "Engine/StaticMesh.h"
@@ -1512,7 +1513,8 @@ bool ASwarmBossManager::RebalanceParts(ESwarmPartId FirstPartId, ESwarmPartId Se
 // OutMovement가 있으면 실제 적용한 경우에만 이후 이동이 남았는지 기록한다.
 // 재분배를 계획하고 적용하기까지 걸린 전체 시간을 한 줄로 기록한다.
 // 재구성 시간이 유효한 양수가 아니면 거부한다. 모든 부위가 이미 목표 개수이면 아무것도 바꾸지 않고 true를 반환한다.
-// 전달이 일부만 성공하면 성공한 변경은 유지하고 false를 반환한다.
+// 게임 스레드에서 부위별 입력을 준비하고 Assign()을 병렬로 실행한다. 모든 부위의 배정이 성공해야 실제 구체에 적용한다.
+// 적용 중 전달이 일부만 성공하면 성공한 변경은 유지하고 false를 반환한다.
 bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts,
 	float DeltaTime, TOptional<bool>* OutMovement)
 {
@@ -1669,61 +1671,107 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		}
 	}
 
-	// 전달한 구체뿐 아니라 부위의 생존 구체 전체를 새 목표와 1:1로 짝지어 최종 배치가 겹치지 않게 한다.
-	// 목표마다 가까운 미배정 구체를 고르고 먼 이동은 도미노로 보정한다.
-	for (int32 Index = 0; Index < PartCount; ++Index)
+	struct FPartAssignment
 	{
-		const ESwarmPartId PartId = PartTargetCounts[Index].Key;
-
-		if (!Results[Index].bSuccess)
-		{
-			continue;
-		}
-
-		const int32 TargetCount = PartTargetCounts[Index].Value;
-		const TArray<int32>& ParticleIds = PlannedMembers.FindOrAdd(PartId);
-
-		if (ParticleIds.Num() != TargetCount || Results[Index].Points.Num() != TargetCount)
-		{
-			return false;
-		}
-
-		// 배정의 출발점은 부위 로컬 좌표다. 원래 있던 구체는 현재 위치(이동 중이면 지금 있는 곳), 이번에 들어온 구체는
-		// 현재 위치(아직 보낸 부위 쪽, 관절 근처)를 이 부위 도형 안으로 붙인 점이다. 보낸 구체는 관절 근처에 퍼져 있으므로
-		// 출발점도 연결 면 위에 조각 모양으로 퍼진다.
-		// - 관절(Gap 가운데)을 쓰면 Gap이 클 때 출발점 근처에 목표가 없어 도미노가 사슬을 시작하지 못했다(100~400cm 이동).
-		// - 연결점 한 점을 쓰면 한 번에 많이 받을 때(20~30개) 모두 같은 점에서 출발해, 그 근처 목표 몇 개를 차지한 뒤
-		//   사슬이 바깥으로 뻗지 못하고 막혔다(Play: 왼다리 26개 유입 시 LongMoves=17).
-		const FSwarmPart& Part = *TargetParts[Index];
+		ESwarmPartId PartId;
 		TArray<FVector> Starts;
-		Starts.Reserve(TargetCount);
+		TConstArrayView<FVector> Targets;
+		FSwarmAssignSettings Settings;
+		TArray<int32> TargetIndices;
+		bool bSuccess = false;
+	};
 
-		for (int32 ParticleId : ParticleIds)
+	TArray<FPartAssignment> Assignments;
+#if WITH_DEV_AUTOMATION_TESTS
+	double AssignmentMs = 0.0;
+#endif
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_AssignRebalanceParts);
+#if WITH_DEV_AUTOMATION_TESTS
+		const double AssignmentStart = RebalanceTestResult ? FPlatformTime::Seconds() : 0.0;
+#endif
+		Assignments.Reserve(PartCount);
+
+		// 생존 구체 전체를 새 목표와 1:1로 짝짓기 위해 ParticleId 순서의 시작점과 기존 순서의 목표점을 준비한다.
+		for (int32 Index = 0; Index < PartCount; ++Index)
 		{
-			const FVector& Position = Placement.Particles[ParticleId].LocalPosition;
-			Starts.Add(MovedParticleIds.Contains(ParticleId)
-				? FSwarmShapeSampler::ClampInside(Position, Part.Definition.Shape, Placement.HalfExtents.FindChecked(PartId)) : Position);
+			const FSwarmSamplingResult& Result = Results[Index];
+			if (!Result.bSuccess)
+			{
+				continue;
+			}
+
+			const ESwarmPartId PartId = PartTargetCounts[Index].Key;
+			const int32 TargetCount = PartTargetCounts[Index].Value;
+			// 모든 구체를 내보낸 부위도 빈 시작점·목표점 배열로 배정한다.
+			const TArray<int32>& ParticleIds = PlannedMembers.FindOrAdd(PartId);
+
+			if (ParticleIds.Num() != TargetCount || Result.Points.Num() != TargetCount)
+			{
+				return false;
+			}
+
+			const FSwarmPart& Part = *TargetParts[Index];
+			FPartAssignment& Assignment = Assignments.AddDefaulted_GetRef();
+			Assignment.PartId = PartId;
+			Assignment.Targets = Result.Points;
+			Assignment.Starts.Reserve(TargetCount);
+
+			// 기존 구체는 현재 부위 로컬 위치에서, 유입 구체는 현재 위치를 목적지 도형 내부로 붙인 점에서 배정한다.
+			// 유입 시작점을 관절이나 연결점 하나로 모으면 가까운 목표가 부족해 도미노 사슬이 퍼지기 어렵다.
+			for (int32 ParticleId : ParticleIds)
+			{
+				const FVector& Position = Placement.Particles[ParticleId].LocalPosition;
+				Assignment.Starts.Add(MovedParticleIds.Contains(ParticleId)
+					? FSwarmShapeSampler::ClampInside(Position, Part.Definition.Shape, Result.HalfExtents) : Position);
+			}
+
+			const FSwarmSamplingSettings& Sampling = Part.SamplingSettings;
+			const double MinimumSpacing = 2.0 * Sampling.ParticleRadius + Sampling.SpacingMargin;
+			// 격자 크기는 탐색 비용만 바꾸고, 도미노의 먼 이동 기준은 구체 중심 최소 간격을 기준으로 유지한다.
+			Assignment.Settings.CellSize = MinimumSpacing * 2.0;
+			Assignment.Settings.LongMoveThreshold = MinimumSpacing * LongMoveThresholdScale;
+			Assignment.Settings.MaxLongMoveRepairs = MaxLongMoveRepairs;
 		}
 
-		const FSwarmSamplingSettings& Sampling = TargetParts[Index]->SamplingSettings;
-		FSwarmAssignSettings AssignSettings;
-		const double MinimumSpacing = 2.0 * Sampling.ParticleRadius + Sampling.SpacingMargin;
-		// 격자 크기는 탐색 비용만 바꾸고, 도미노의 먼 이동 기준은 구체 중심 최소 간격을 기준으로 유지한다.
-		AssignSettings.CellSize = MinimumSpacing * 2.0;
-		AssignSettings.LongMoveThreshold = MinimumSpacing * LongMoveThresholdScale;
-		AssignSettings.MaxLongMoveRepairs = MaxLongMoveRepairs;
-
-		TArray<int32> Assignment;
-
-		if (!FSwarmTargetAssigner::Assign(Starts, Results[Index].Points, AssignSettings, Assignment))
+		EParallelForFlags Flags = EParallelForFlags::Unbalanced;
+#if WITH_DEV_AUTOMATION_TESTS
+		if (RebalanceTestResult && RebalanceTestResult->bForceSingleThread)
 		{
-			return false;
+			Flags |= EParallelForFlags::ForceSingleThread;
 		}
+#endif
 
+		// 각 작업은 자기 부위만 계산한다. ParallelFor가 반환할 때까지 Assignments와 Results의 배열을 유지한다.
+		ParallelFor(Assignments.Num(), [PartAssignments = Assignments.GetData()](int32 Index)
+		{
+			FPartAssignment& Assignment = PartAssignments[Index];
+			Assignment.bSuccess = FSwarmTargetAssigner::Assign(Assignment.Starts, Assignment.Targets,
+				Assignment.Settings, Assignment.TargetIndices);
+		}, Flags);
+
+		for (const FPartAssignment& Assignment : Assignments)
+		{
+			if (!Assignment.bSuccess)
+			{
+				return false;
+			}
+		}
+#if WITH_DEV_AUTOMATION_TESTS
+		if (RebalanceTestResult)
+		{
+			AssignmentMs = (FPlatformTime::Seconds() - AssignmentStart) * 1000.0;
+		}
+#endif
+	}
+
+	for (const FPartAssignment& Assignment : Assignments)
+	{
+		const TArray<int32>& ParticleIds = PlannedMembers.FindChecked(Assignment.PartId);
 		for (int32 ParticleIndex = 0; ParticleIndex < ParticleIds.Num(); ++ParticleIndex)
 		{
 			FSwarmParticle& Particle = Placement.Particles[ParticleIds[ParticleIndex]];
-			Particle.TargetLocalPosition = Results[Index].Points[Assignment[ParticleIndex]];
+			Particle.TargetLocalPosition = Assignment.Targets[Assignment.TargetIndices[ParticleIndex]];
 			Particle.RemainingMoveTime = Particle.LocalPosition == Particle.TargetLocalPosition ? 0.0f : ReconstructionDuration;
 		}
 	}
@@ -1735,6 +1783,19 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 	{
 		*OutMovement = bStillMoving;
 	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	if (RebalanceTestResult)
+	{
+		RebalanceTestResult->AssignmentMs = AssignmentMs;
+		RebalanceTestResult->RebalanceMs = RebalanceMs;
+		RebalanceTestResult->TargetIndicesByPart.Reset();
+		for (FPartAssignment& Assignment : Assignments)
+		{
+			RebalanceTestResult->TargetIndicesByPart.Add(Assignment.PartId, MoveTemp(Assignment.TargetIndices));
+		}
+	}
+#endif
 
 	UE_LOG(LogSwarmBossManager, Display,
 		TEXT("[SwarmPerf] 재분배 | %d개 생존 | %.3f ms | %s"),

@@ -147,6 +147,21 @@ private:
 	friend class FSwarmLandingTargetTest;
 	friend class FSwarmFacingTest;
 
+#if WITH_DEV_AUTOMATION_TESTS
+	friend struct FSwarmRebalanceAssignmentTest;
+
+	// 테스트에서 같은 입력으로 직렬·병렬을 실행하고 부위별 목표 인덱스와 경과 시간을 읽는다.
+	struct FRebalanceTestResult
+	{
+		TMap<ESwarmPartId, TArray<int32>> TargetIndicesByPart;
+		double AssignmentMs = 0.0;
+		double RebalanceMs = 0.0;
+		bool bForceSingleThread = false;
+	};
+
+	FRebalanceTestResult* RebalanceTestResult = nullptr;
+#endif
+
 	struct FRebalancePlacement
 	{
 		TMap<ESwarmPartId, FVector> HalfExtents;
