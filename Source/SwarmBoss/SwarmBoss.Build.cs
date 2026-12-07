@@ -23,6 +23,11 @@ public class SwarmBoss : ModuleRules
 
 		PrivateDependencyModuleNames.AddRange(new string[] { });
 
+		if (Target.bBuildEditor)
+		{
+			PrivateDependencyModuleNames.Add("UnrealEd");
+		}
+
 		PublicIncludePaths.AddRange(new string[] {
 			"SwarmBoss",
 			"SwarmBoss/Variant_Horror",
