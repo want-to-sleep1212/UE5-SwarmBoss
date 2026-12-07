@@ -4,6 +4,8 @@
 
 투사체가 군체를 통과한 직후, 보스 관리자는 생존 구체를 재분배하고 새 목표를 한 프레임에서 계산합니다. Unreal Insights에서 재분배가 일어난 프레임 전체, 그 안의 `Swarm_Rebalance`, 구체가 이동하는 동안의 `Swarm_UpdateMovement`를 구분해 측정했습니다. [피격과 재구성](HitAndReconstruction.md)
 
+2,000개 최적화 이후의 규모별 측정과 부위별 병렬 배정은 후속 문서에 정리했습니다. [프로파일링 2](Profiling2.md)
+
 ## 재분배가 실행되는 프레임 찾기
 
 Unreal Insights의 게임 스레드 타임라인에서 관통 중인 구체 제거, 관통 직후의 재분배, 이후 프레임마다 이어지는 위치 갱신을 비교했습니다. 재분배가 가장 오래 걸린 초기 기록에서는 게임 스레드 프레임 **80.52ms** 중 **66.07ms**가 `Swarm_Rebalance`에 쓰였습니다. 구체 제거는 호출당 최대 0.05ms, 이후 구체 위치 갱신은 호출당 최대 5.14ms였습니다. [`ASwarmBossManager::Tick()`](../Source/SwarmBoss/Boss/SwarmBossManager.cpp#L1866)
