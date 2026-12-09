@@ -6,7 +6,7 @@ Unreal Engine 5.7과 C++로 개발 중인 군체 보스 기술 데모입니다. 
 
 ## 시연
 
-![투사체 피격 후 군체 재구성](Media/swarm-hit-reconstruction.gif)
+![구체 10,000개 군체의 피격 후 재구성](Media/swarm-hit-reconstruction-10000.gif)
 
 [시연 영상](https://youtu.be/WgvwN_u2ToU)
 
