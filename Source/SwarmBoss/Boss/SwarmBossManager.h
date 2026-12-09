@@ -4,6 +4,7 @@
 #include "Boss/SwarmFormDefinition.h"
 #include "Swarm/SwarmParticleStore.h"
 #include "Swarm/SwarmShapeSampler.h"
+#include "Swarm/SwarmTargetAssigner.h"
 #include "SwarmBossManager.generated.h"
 
 class UInstancedStaticMeshComponent;
@@ -146,6 +147,38 @@ private:
 	friend class FSwarmLandingPoseTest;
 	friend class FSwarmLandingTargetTest;
 	friend class FSwarmFacingTest;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	friend struct FSwarmRebalanceAssignmentTest;
+
+	// 테스트에서 같은 입력으로 직렬·병렬을 실행하고 부위별 목표 인덱스와 경과 시간을 읽는다.
+	struct FRebalanceTestResult
+	{
+		struct FPartProbe
+		{
+			TArray<int32> ParticleIds;
+			TArray<FVector> Starts;
+			TArray<FVector> Targets;
+			FSwarmAssignSettings Settings;
+			FSwarmAssignStats Stats;
+		};
+
+		TMap<ESwarmPartId, TArray<int32>> TargetIndicesByPart;
+		TMap<ESwarmPartId, FPartProbe> PartProbes;
+		double AssignmentMs = 0.0;
+		double RebalanceMs = 0.0;
+		bool bForceSingleThread = false;
+		bool bProbeDomino = false;
+		bool bDetailedDominoProbe = false;
+		bool bProfileFindWithin = false;
+		bool bRecordAssignment = true;
+		ESwarmDominoSearch DominoSearch = FSwarmAssignSettings{}.DominoSearch;
+	};
+
+	FRebalanceTestResult* RebalanceTestResult = nullptr;
+	// 다음 재분배 입력을 저장할 때까지 모아 둔 제거 구체의 당시 부위와 ParticleStore 인덱스.
+	TArray<TPair<ESwarmPartId, int32>> PendingDominoHitParticles;
+#endif
 
 	struct FRebalancePlacement
 	{

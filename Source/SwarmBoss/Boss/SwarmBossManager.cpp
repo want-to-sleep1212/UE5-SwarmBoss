@@ -2,6 +2,7 @@
 #include "SwarmBossAnimationComponent.h"
 #include "SwarmBossCameraManager.h"
 
+#include "Async/ParallelFor.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/SceneComponent.h"
 #include "Engine/StaticMesh.h"
@@ -17,12 +18,307 @@
 #include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "UObject/ConstructorHelpers.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Engine/Engine.h"
+#include "HAL/IConsoleManager.h"
+#endif
+
 DEFINE_LOG_CATEGORY_STATIC(LogSwarmBossManager, Log, All);
 
 namespace
 {
 	// 피격 격자의 셀 크기를 정할 때만 사용하는 기준 투사체 반지름(cm).
 	constexpr double ReferenceProjectileRadius = 15.0;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	TAutoConsoleVariable<int32> CVarSwarmFindWithinStats(TEXT("Swarm.Domino.FindWithinStats"), 0,
+		TEXT("Set to 1 to profile FindWithin in PIE and in a separate comparison replay."));
+
+	struct FDominoHitPartInput
+	{
+		ESwarmPartId PartId = ESwarmPartId::None;
+		TArray<FVector> Starts;
+		TArray<FVector> Targets;
+		FSwarmAssignSettings Settings;
+		TArray<int32> LiveTargetIndices;
+	};
+
+	struct FDominoHitCapture
+	{
+		TWeakObjectPtr<UWorld> World;
+		TArray<TPair<ESwarmPartId, int32>> RemovedParticles;
+		TArray<FDominoHitPartInput> Parts;
+		double LiveRebalanceMs = 0.0;
+	};
+
+	FDominoHitCapture DominoHitCapture;
+	TWeakObjectPtr<UWorld> ArmedDominoHitWorld;
+
+	struct FFindWithinRebalanceProfile
+	{
+		FSwarmFindWithinStats Query;
+		double DominoMs = 0.0;
+		ESwarmPartId SlowestPart = ESwarmPartId::None;
+		const FSwarmAssignStats* Slowest = nullptr;
+
+		// 병렬 배정이 끝난 부위의 누적 통계를 더하고 Assign 경과 시간이 가장 긴 부위를 기억한다.
+		void Add(ESwarmPartId PartId, const FSwarmAssignStats& Stats)
+		{
+			Query.Accumulate(Stats.FindWithin);
+			DominoMs += Stats.Timings.DominoMs;
+			if (!Slowest || Stats.Milliseconds > Slowest->Milliseconds)
+			{
+				SlowestPart = PartId;
+				Slowest = &Stats;
+			}
+		}
+	};
+
+	// Label로 구분한 한 재분배의 병렬 배정 경과 시간과 워커별 합계, 실제 조회 및 캐시 후보 검사 횟수를 Output Log에 출력한다.
+	void LogFindWithinProfile(const TCHAR* Label, double AssignmentWallMs, const FFindWithinRebalanceProfile& Profile)
+	{
+		const FSwarmFindWithinStats& Stats = Profile.Query;
+		const uint64 TotalCycles = Stats.GetTotalCycles();
+		const auto Ratio = [](double Numerator, double Denominator)
+		{
+			return Denominator > 0.0 ? Numerator / Denominator : 0.0;
+		};
+		const auto Percent = [&Ratio](double Numerator, double Denominator)
+		{
+			return 100.0 * Ratio(Numerator, Denominator);
+		};
+		const auto Ms = [](uint64 Cycles)
+		{
+			return FPlatformTime::ToMilliseconds64(Cycles);
+		};
+
+		UE_LOG(LogSwarmBossManager, Display,
+			TEXT("[SwarmFindWithin] %s | Assign wall %.3f ms | Domino sum %.3f ms | FindWithin sum %.3f ms | Calls %lld"),
+			Label, AssignmentWallMs, Profile.DominoMs, Ms(TotalCycles), Stats.Calls);
+		if (Profile.Slowest)
+		{
+			const FSwarmAssignStats& Slow = *Profile.Slowest;
+			UE_LOG(LogSwarmBossManager, Display,
+				TEXT("[SwarmFindWithin] %s | Slowest Assign %s %.3f ms | Grid %.3f | Nearest %.3f | Domino %.3f | FindWithin %.3f"),
+				Label, *UEnum::GetValueAsString(Profile.SlowestPart), Slow.Milliseconds, Slow.Timings.GridMs,
+				Slow.Timings.FindNearestMs, Slow.Timings.DominoMs, Ms(Slow.FindWithin.GetTotalCycles()));
+		}
+		UE_LOG(LogSwarmBossManager, Display,
+			TEXT("[SwarmFindWithin] %s | Setup %.3f ms (%.1f%%) | Scan (lookup+distance+collect) %.3f ms (%.1f%%) | Sort %.3f ms (%.1f%%) | Store %.3f ms (%.1f%%) | Temp release %.3f ms (%.1f%%)"),
+			Label, Ms(Stats.SetupCycles), Percent(Stats.SetupCycles, TotalCycles), Ms(Stats.ScanCycles), Percent(Stats.ScanCycles, TotalCycles),
+			Ms(Stats.SortCycles), Percent(Stats.SortCycles, TotalCycles), Ms(Stats.StoreCycles), Percent(Stats.StoreCycles, TotalCycles),
+			Ms(Stats.ReleaseCycles), Percent(Stats.ReleaseCycles, TotalCycles));
+
+		const int64 Empty = Stats.VisitedCells - Stats.OccupiedCells;
+		UE_LOG(LogSwarmBossManager, Display,
+			TEXT("[SwarmFindWithin] %s | Cells %lld (occupied %lld, empty %lld / %.1f%%) | cells/call %.2f | occupied/call %.2f"),
+			Label, Stats.VisitedCells, Stats.OccupiedCells, Empty, Percent(Empty, Stats.VisitedCells),
+			Ratio(Stats.VisitedCells, Stats.Calls), Ratio(Stats.OccupiedCells, Stats.Calls));
+		UE_LOG(LogSwarmBossManager, Display,
+			TEXT("[SwarmFindWithin] %s | Distance tests %lld (passed %lld / %.1f%%, rejected %lld) | tests/call %.2f | candidates/call %.2f | max %d | Sort calls %lld | Found/Out capacity growth %lld/%lld"),
+			Label, Stats.DistanceChecks, Stats.FoundCandidates, Percent(Stats.FoundCandidates, Stats.DistanceChecks),
+			Stats.DistanceChecks - Stats.FoundCandidates, Ratio(Stats.DistanceChecks, Stats.Calls),
+			Ratio(Stats.FoundCandidates, Stats.Calls), Stats.MaxCandidates, Stats.Calls, Stats.FoundArrayGrowths, Stats.OutArrayGrowths);
+		const int64 CacheHits = Stats.ReachableCalls - Stats.Calls;
+		UE_LOG(LogSwarmBossManager, Display,
+			TEXT("[SwarmFindWithin] %s | Reachable %lld (hit %lld / %.1f%%, miss %lld) | Examined %lld | Own %lld | Visited %lld | Direction %lld (%.1f%%) | Cost %lld | Enqueued %lld (%.1f%%) | Goal %lld"),
+			Label, Stats.ReachableCalls, CacheHits, Percent(CacheHits, Stats.ReachableCalls), Stats.Calls,
+			Stats.ExaminedCandidates, Stats.OwnTargetSkips, Stats.VisitedSkips, Stats.DirectionSkips,
+			Percent(Stats.DirectionSkips, Stats.ExaminedCandidates), Stats.CostSkips, Stats.QueuedOwners,
+			Percent(Stats.QueuedOwners, Stats.ExaminedCandidates), Stats.GoalEdges);
+	}
+
+	// 게임 콘솔에서 받은 플레이 월드를 우선 사용한다. 에디터 Output Log에서 호출하면 기본 PIE 인스턴스를 찾는다.
+	UWorld* ResolveDominoHitWorld(UWorld* World)
+	{
+		if (World && World->IsGameWorld())
+		{
+			return World;
+		}
+
+		const FWorldContext* PlayContext = GEngine ? GEngine->GetWorldContextFromPIEInstance(0) : nullptr;
+		return PlayContext ? PlayContext->World() : nullptr;
+	}
+
+	// 콘솔이 가리키는 플레이 월드의 이전 비교 기록을 비우고, 다음 피격으로 배정이 이뤄질 때 입력을 한 번 저장하도록 준비한다.
+	void ArmDominoHitCapture(const TArray<FString>&, UWorld* World, FOutputDevice& Output)
+	{
+		World = ResolveDominoHitWorld(World);
+		if (!World)
+		{
+			Output.Log(TEXT("[SwarmDominoHit] Run Swarm.Domino.CaptureHit in the active play session."));
+			return;
+		}
+
+		DominoHitCapture = {};
+		ArmedDominoHitWorld = World;
+		Output.Log(TEXT("[SwarmDominoHit] Armed. Land a hit and wait for rebalance."));
+	}
+
+	// 저장된 부위 로컬 시작점·목표점으로 BFS, 사영 그리디, 두 A*를 같은 ParallelFor 조건에서 반복한다.
+	// 경과 시간 중앙값, 방향 단계별 시도 횟수, 전체 확장 수와 배정 품질을 기록한다. 세부 조회 계측은 별도로 수집한다.
+	void CompareCapturedDominoHit(const TArray<FString>&, UWorld* World, FOutputDevice& Output)
+	{
+		World = ResolveDominoHitWorld(World);
+		const FDominoHitCapture& Capture = DominoHitCapture;
+		if (!World || Capture.World.Get() != World || Capture.Parts.IsEmpty())
+		{
+			Output.Log(TEXT("[SwarmDominoHit] No capture is ready. Run Swarm.Domino.CaptureHit, land a hit and wait for rebalance."));
+			return;
+		}
+
+		struct FPartResult
+		{
+			TArray<int32> TargetIndices;
+			FSwarmAssignStats Stats;
+			bool bSuccess = false;
+		};
+		struct FReplayMode
+		{
+			const TCHAR* Name;
+			ESwarmDominoSearch Search;
+		};
+		constexpr FReplayMode Modes[] = {
+			{TEXT("BFS"), ESwarmDominoSearch::BreadthFirst},
+			{TEXT("Greedy"), ESwarmDominoSearch::ProjectionGreedy},
+			{TEXT("AStar"), ESwarmDominoSearch::ProjectionAStar},
+			{TEXT("AStarDirectional"), ESwarmDominoSearch::ProjectionAStarWithDirectionLimit},
+		};
+		struct FModeResult
+		{
+			TArray<double> AssignTimes;
+			TArray<double> DominoSums;
+			int32 LongBefore = 0;
+			int32 LongAfter = 0;
+			int64 Expanded = 0;
+			int32 DirectionSearches[3] = {};
+			double MoveTotal = 0.0;
+		};
+		constexpr int32 ModeCount = UE_ARRAY_COUNT(Modes);
+		constexpr int32 Warmups = 3;
+		constexpr int32 Samples = 21;
+		TArray<FPartResult> Results;
+		Results.SetNum(Capture.Parts.Num());
+		// 캡처한 좌표와 설정으로 지정 모드의 부위별 배정을 실행한다. 세부 계측 여부는 재실행별로 명시한다.
+		const auto RunAssignments = [&](ESwarmDominoSearch Search, bool bProfile)
+		{
+			ParallelFor(Results.Num(), [&Capture, &Results, Search, bProfile](int32 Index)
+			{
+				const FDominoHitPartInput& Part = Capture.Parts[Index];
+				FPartResult& Result = Results[Index];
+				FSwarmAssignSettings Settings = Part.Settings;
+				Settings.DominoSearch = Search;
+				Settings.bProfileFindWithin = bProfile;
+				Result.bSuccess = FSwarmTargetAssigner::Assign(Part.Starts, Part.Targets, Settings,
+					Result.TargetIndices, &Result.Stats);
+			}, EParallelForFlags::Unbalanced);
+		};
+		FModeResult ModeResults[ModeCount];
+		for (int32 Iteration = 0; Iteration < Warmups + Samples; ++Iteration)
+		{
+			for (int32 Pass = 0; Pass < ModeCount; ++Pass)
+			{
+				const int32 ModeIndex = (Iteration + Pass) % ModeCount;
+				const FReplayMode Mode = Modes[ModeIndex];
+				FModeResult& ModeResult = ModeResults[ModeIndex];
+				const double Start = FPlatformTime::Seconds();
+				{
+					TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_DominoHitAssign);
+					RunAssignments(Mode.Search, false);
+				}
+				const double AssignMs = (FPlatformTime::Seconds() - Start) * 1000.0;
+
+				double DominoSumMs = 0.0;
+				for (int32 Index = 0; Index < Results.Num(); ++Index)
+				{
+					const FPartResult& Result = Results[Index];
+					const FDominoHitPartInput& Part = Capture.Parts[Index];
+				if (!Result.bSuccess || (Mode.Search == Part.Settings.DominoSearch
+						&& Result.TargetIndices != Part.LiveTargetIndices))
+					{
+					Output.Log(TEXT("[SwarmDominoHit] Replay failed or differs from the live assignment."));
+						return;
+					}
+					const FSwarmAssignStats& Stats = Result.Stats;
+					DominoSumMs += Stats.Timings.DominoMs;
+					if (Iteration == 0)
+					{
+						ModeResult.LongBefore += Stats.GreedyLongMoves;
+						ModeResult.LongAfter += Stats.LongMoves;
+						ModeResult.MoveTotal += Stats.AverageMove * Part.Starts.Num();
+						ModeResult.Expanded += Stats.AStarPass.Expanded;
+						for (int32 DirectionIndex = 0; DirectionIndex < UE_ARRAY_COUNT(Stats.DominoPasses); ++DirectionIndex)
+						{
+							const FSwarmDominoPassStats& DirectionPass = Stats.DominoPasses[DirectionIndex];
+							ModeResult.Expanded += DirectionPass.Expanded;
+							ModeResult.DirectionSearches[DirectionIndex] += DirectionPass.Searches;
+						}
+						ModeResult.DirectionSearches[2] += Stats.AStarPass.Searches;
+					}
+				}
+
+				if (Iteration >= Warmups)
+				{
+					ModeResult.AssignTimes.Add(AssignMs);
+					ModeResult.DominoSums.Add(DominoSumMs);
+				}
+			}
+		}
+
+		TMap<ESwarmPartId, int32> RemovedByPart;
+		for (const TPair<ESwarmPartId, int32>& Removed : Capture.RemovedParticles)
+		{
+			++RemovedByPart.FindOrAdd(Removed.Key);
+		}
+		for (const auto& Pair : RemovedByPart)
+		{
+		Output.Logf(TEXT("[SwarmDominoHit] Hit %s: %d"),
+				*UEnum::GetValueAsString(Pair.Key), Pair.Value);
+		}
+	Output.Logf(TEXT("[SwarmDominoHit] live rebalance %.3f ms, %d removed, %d assigned parts, %d samples per mode"),
+			Capture.LiveRebalanceMs, Capture.RemovedParticles.Num(), Capture.Parts.Num(), Samples);
+		for (int32 ModeIndex = 0; ModeIndex < ModeCount; ++ModeIndex)
+		{
+			FModeResult& Result = ModeResults[ModeIndex];
+			Result.AssignTimes.Sort();
+			Result.DominoSums.Sort();
+		Output.Logf(
+				TEXT("[SwarmDominoHit] %s | Assign wall %.3f ms | Domino sum %.3f ms | Long %d -> %d | Expanded %lld | Total move %.1f cm | Searches 60/90/free %d/%d/%d"),
+				Modes[ModeIndex].Name, Result.AssignTimes[Samples / 2], Result.DominoSums[Samples / 2],
+				Result.LongBefore, Result.LongAfter, Result.Expanded, Result.MoveTotal,
+				Result.DirectionSearches[0], Result.DirectionSearches[1], Result.DirectionSearches[2]);
+		}
+
+		if (CVarSwarmFindWithinStats.GetValueOnGameThread() != 0)
+		{
+			for (const FReplayMode& Mode : Modes)
+			{
+				const double Start = FPlatformTime::Seconds();
+				RunAssignments(Mode.Search, true);
+				const double AssignmentMs = (FPlatformTime::Seconds() - Start) * 1000.0;
+				FFindWithinRebalanceProfile Profile;
+				for (int32 Index = 0; Index < Results.Num(); ++Index)
+				{
+					if (!Results[Index].bSuccess)
+					{
+						UE_LOG(LogSwarmBossManager, Warning, TEXT("[SwarmFindWithin] %s diagnostic replay failed."), Mode.Name);
+						return;
+					}
+					Profile.Add(Capture.Parts[Index].PartId, Results[Index].Stats);
+				}
+				const FString Label = FString::Printf(TEXT("Replay %s (profiled sample)"), Mode.Name);
+				LogFindWithinProfile(*Label, AssignmentMs, Profile);
+			}
+		}
+	}
+
+	FAutoConsoleCommand ArmDominoHitCaptureCommand(TEXT("Swarm.Domino.CaptureHit"),
+		TEXT("Clear the previous capture and arm the next hit that triggers reassignment in the active play session."),
+		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateStatic(&ArmDominoHitCapture));
+	FAutoConsoleCommand CompareDominoHitCommand(TEXT("Swarm.Domino.CompareHit"),
+		TEXT("Compare BFS, projection greedy, and projection A* with and without direction limits on the captured hit."),
+		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateStatic(&CompareCapturedDominoHit));
+#endif
 
 	// TotalCount를 Definition.Parts의 AllocationWeight 비율로 나눈 부위별 구체 수를 반환한다.
 	// 각 부위는 TotalCount × 가중치 / 가중치 합을 정수로 버림한 수를 받고, 버림으로 남은 수는 RemainderPartId 부위에 더한다.
@@ -1196,6 +1492,7 @@ void ASwarmBossManager::AddPartParticles(const FSwarmPartPlacement& Placement, d
 
 // 구체 이동·재분배 대기를 지우고 각 ISM과 InstanceToParticle 배열을 비운다. Play 중인 보스의 방향 추적 Tick은 유지한다.
 // 중앙 저장소와 피격 격자를 비우고 ExpectedParticleCount개를 위한 용량을 확보한다.
+// 구체 ID가 다시 할당되므로 아직 비교 입력으로 저장되지 않은 피격 기록도 지운다.
 // ParticleRadius는 초기 구체의 로컬 반지름(cm)이며, 기준 투사체 반지름과 합쳐 격자의 셀 크기를 정한다.
 void ASwarmBossManager::ResetParticles(int32 ExpectedParticleCount, double ParticleRadius)
 {
@@ -1203,6 +1500,9 @@ void ASwarmBossManager::ResetParticles(int32 ExpectedParticleCount, double Parti
 	bRebalancePending = false;
 	bHasPendingParticleMovement = false;
 	ParticleMovementTiming = {};
+#if WITH_DEV_AUTOMATION_TESTS
+	PendingDominoHitParticles.Reset();
+#endif
 
 	for (TPair<ESwarmPartId, FSwarmPart>& Entry : Parts)
 	{
@@ -1237,12 +1537,16 @@ FSwarmPart* ASwarmBossManager::FindPartByComponent(const UPrimitiveComponent* Hi
 
 // 조회가 끝난 뒤 Particles 배열의 인덱스인 ParticleIds로 활성 구체를 제거하고 실제 제거한 수를 반환한다.
 // 교환 삭제로 인스턴스 번호가 바뀔 수 있으므로 매번 구체의 현재 소속과 InstanceIndex를 읽는다.
-// 범위를 벗어나거나 이미 비활성인 ID는 건너뛴다.
+// 범위를 벗어나거나 이미 비활성인 ID는 건너뛴다. 피격 비교를 켠 월드에서는 제거한 구체의 ID와 당시 부위를 기록한다.
 int32 ASwarmBossManager::RemoveHitParticles(TConstArrayView<int32> ParticleIds)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_RemoveHits);
 	const TArray<FSwarmParticle>& Particles = ParticleStore.GetParticles();
 	int32 RemovedCount = 0;
+#if WITH_DEV_AUTOMATION_TESTS
+	const UWorld* World = GetWorld();
+	const bool bCaptureHit = World && ArmedDominoHitWorld.Get() == World;
+#endif
 
 	for (int32 ParticleId : ParticleIds)
 	{
@@ -1252,10 +1556,17 @@ int32 ASwarmBossManager::RemoveHitParticles(TConstArrayView<int32> ParticleIds)
 		}
 
 		const FSwarmParticle& Particle = Particles[ParticleId];
-		const FSwarmPart* Part = Parts.Find(Particle.PartId);
+		const ESwarmPartId HitPartId = Particle.PartId;
+		const FSwarmPart* Part = Parts.Find(HitPartId);
 		if (Part && RemoveInstance(Part->Instances, Particle.InstanceIndex))
 		{
 			++RemovedCount;
+#if WITH_DEV_AUTOMATION_TESTS
+			if (bCaptureHit)
+			{
+				PendingDominoHitParticles.Emplace(HitPartId, ParticleId);
+			}
+#endif
 		}
 	}
 
@@ -1512,7 +1823,10 @@ bool ASwarmBossManager::RebalanceParts(ESwarmPartId FirstPartId, ESwarmPartId Se
 // OutMovement가 있으면 실제 적용한 경우에만 이후 이동이 남았는지 기록한다.
 // 재분배를 계획하고 적용하기까지 걸린 전체 시간을 한 줄로 기록한다.
 // 재구성 시간이 유효한 양수가 아니면 거부한다. 모든 부위가 이미 목표 개수이면 아무것도 바꾸지 않고 true를 반환한다.
-// 전달이 일부만 성공하면 성공한 변경은 유지하고 false를 반환한다.
+// 게임 스레드에서 부위별 입력을 준비하고 Assign()을 병렬로 실행한다. 모든 부위의 배정이 성공해야 실제 구체에 적용한다.
+// 비교할 피격이 기록된 경우 실제 적용에 성공한 부위의 배정 입력과 BFS 목표 인덱스로 최근 피격 기록을 갱신한다.
+// PIE 조회 계측이 켜져 있으면 각 워커의 통계를 재분배가 끝난 뒤 한 번 출력한다.
+// 적용 중 전달이 일부만 성공하면 성공한 변경은 유지하고 false를 반환한다.
 bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, int32>> PartTargetCounts,
 	float DeltaTime, TOptional<bool>* OutMovement)
 {
@@ -1555,6 +1869,16 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 
 	if (bAlreadyBalanced)
 	{
+#if WITH_DEV_AUTOMATION_TESTS
+		if (!PendingDominoHitParticles.IsEmpty())
+		{
+			PendingDominoHitParticles.Reset();
+			if (DominoHitCapture.World.Get() == GetWorld())
+			{
+				DominoHitCapture = {};
+			}
+		}
+#endif
 		return true;
 	}
 
@@ -1669,61 +1993,132 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 		}
 	}
 
-	// 전달한 구체뿐 아니라 부위의 생존 구체 전체를 새 목표와 1:1로 짝지어 최종 배치가 겹치지 않게 한다.
-	// 목표마다 가까운 미배정 구체를 고르고 먼 이동은 도미노로 보정한다.
-	for (int32 Index = 0; Index < PartCount; ++Index)
+	struct FPartAssignment
 	{
-		const ESwarmPartId PartId = PartTargetCounts[Index].Key;
-
-		if (!Results[Index].bSuccess)
-		{
-			continue;
-		}
-
-		const int32 TargetCount = PartTargetCounts[Index].Value;
-		const TArray<int32>& ParticleIds = PlannedMembers.FindOrAdd(PartId);
-
-		if (ParticleIds.Num() != TargetCount || Results[Index].Points.Num() != TargetCount)
-		{
-			return false;
-		}
-
-		// 배정의 출발점은 부위 로컬 좌표다. 원래 있던 구체는 현재 위치(이동 중이면 지금 있는 곳), 이번에 들어온 구체는
-		// 현재 위치(아직 보낸 부위 쪽, 관절 근처)를 이 부위 도형 안으로 붙인 점이다. 보낸 구체는 관절 근처에 퍼져 있으므로
-		// 출발점도 연결 면 위에 조각 모양으로 퍼진다.
-		// - 관절(Gap 가운데)을 쓰면 Gap이 클 때 출발점 근처에 목표가 없어 도미노가 사슬을 시작하지 못했다(100~400cm 이동).
-		// - 연결점 한 점을 쓰면 한 번에 많이 받을 때(20~30개) 모두 같은 점에서 출발해, 그 근처 목표 몇 개를 차지한 뒤
-		//   사슬이 바깥으로 뻗지 못하고 막혔다(Play: 왼다리 26개 유입 시 LongMoves=17).
-		const FSwarmPart& Part = *TargetParts[Index];
+		ESwarmPartId PartId;
 		TArray<FVector> Starts;
-		Starts.Reserve(TargetCount);
+		TConstArrayView<FVector> Targets;
+		FSwarmAssignSettings Settings;
+		TArray<int32> TargetIndices;
+		bool bSuccess = false;
+#if WITH_DEV_AUTOMATION_TESTS
+		FSwarmAssignStats Stats;
+#endif
+	};
 
-		for (int32 ParticleId : ParticleIds)
+	TArray<FPartAssignment> Assignments;
+#if WITH_DEV_AUTOMATION_TESTS
+	const UWorld* World = GetWorld();
+	const bool bLogLiveFindWithin = !RebalanceTestResult && World && World->WorldType == EWorldType::PIE
+		&& CVarSwarmFindWithinStats.GetValueOnGameThread() != 0;
+	const bool bProfileFindWithin = bLogLiveFindWithin || (RebalanceTestResult && RebalanceTestResult->bProfileFindWithin);
+	const bool bCollectAssignStats = bProfileFindWithin || (RebalanceTestResult && RebalanceTestResult->bProbeDomino);
+	double AssignmentMs = 0.0;
+#endif
+	{
+		TRACE_CPUPROFILER_EVENT_SCOPE(Swarm_AssignRebalanceParts);
+#if WITH_DEV_AUTOMATION_TESTS
+		const double AssignmentStart = RebalanceTestResult || bLogLiveFindWithin ? FPlatformTime::Seconds() : 0.0;
+#endif
+		Assignments.Reserve(PartCount);
+
+		// 생존 구체 전체를 새 목표와 1:1로 짝짓기 위해 ParticleId 순서의 시작점과 기존 순서의 목표점을 준비한다.
+		for (int32 Index = 0; Index < PartCount; ++Index)
 		{
-			const FVector& Position = Placement.Particles[ParticleId].LocalPosition;
-			Starts.Add(MovedParticleIds.Contains(ParticleId)
-				? FSwarmShapeSampler::ClampInside(Position, Part.Definition.Shape, Placement.HalfExtents.FindChecked(PartId)) : Position);
+			const FSwarmSamplingResult& Result = Results[Index];
+			if (!Result.bSuccess)
+			{
+				continue;
+			}
+
+			const ESwarmPartId PartId = PartTargetCounts[Index].Key;
+			const int32 TargetCount = PartTargetCounts[Index].Value;
+			// 모든 구체를 내보낸 부위도 빈 시작점·목표점 배열로 배정한다.
+			const TArray<int32>& ParticleIds = PlannedMembers.FindOrAdd(PartId);
+
+			if (ParticleIds.Num() != TargetCount || Result.Points.Num() != TargetCount)
+			{
+				return false;
+			}
+
+			const FSwarmPart& Part = *TargetParts[Index];
+			FPartAssignment& Assignment = Assignments.AddDefaulted_GetRef();
+			Assignment.PartId = PartId;
+			Assignment.Targets = Result.Points;
+			Assignment.Starts.Reserve(TargetCount);
+
+			// 기존 구체는 현재 부위 로컬 위치에서, 유입 구체는 현재 위치를 목적지 도형 내부로 붙인 점에서 배정한다.
+			// 유입 시작점을 관절이나 연결점 하나로 모으면 가까운 목표가 부족해 도미노 사슬이 퍼지기 어렵다.
+			for (int32 ParticleId : ParticleIds)
+			{
+				const FVector& Position = Placement.Particles[ParticleId].LocalPosition;
+				Assignment.Starts.Add(MovedParticleIds.Contains(ParticleId)
+					? FSwarmShapeSampler::ClampInside(Position, Part.Definition.Shape, Result.HalfExtents) : Position);
+			}
+
+			const FSwarmSamplingSettings& Sampling = Part.SamplingSettings;
+			const double MinimumSpacing = 2.0 * Sampling.ParticleRadius + Sampling.SpacingMargin;
+			// 격자 크기는 탐색 비용만 바꾸고, 도미노의 먼 이동 기준은 구체 중심 최소 간격을 기준으로 유지한다.
+			Assignment.Settings.CellSize = MinimumSpacing * 2.0;
+			Assignment.Settings.LongMoveThreshold = MinimumSpacing * LongMoveThresholdScale;
+			Assignment.Settings.MaxLongMoveRepairs = MaxLongMoveRepairs;
+#if WITH_DEV_AUTOMATION_TESTS
+			Assignment.Settings.bProfileFindWithin = bProfileFindWithin;
+			if (RebalanceTestResult)
+			{
+				Assignment.Settings.DominoSearch = RebalanceTestResult->DominoSearch;
+				Assignment.Settings.bMeasureDominoHeap = RebalanceTestResult->bDetailedDominoProbe;
+				Assignment.Settings.bCaptureGreedyAssignment = RebalanceTestResult->bDetailedDominoProbe;
+			}
+#endif
 		}
 
-		const FSwarmSamplingSettings& Sampling = TargetParts[Index]->SamplingSettings;
-		FSwarmAssignSettings AssignSettings;
-		const double MinimumSpacing = 2.0 * Sampling.ParticleRadius + Sampling.SpacingMargin;
-		// 격자 크기는 탐색 비용만 바꾸고, 도미노의 먼 이동 기준은 구체 중심 최소 간격을 기준으로 유지한다.
-		AssignSettings.CellSize = MinimumSpacing * 2.0;
-		AssignSettings.LongMoveThreshold = MinimumSpacing * LongMoveThresholdScale;
-		AssignSettings.MaxLongMoveRepairs = MaxLongMoveRepairs;
-
-		TArray<int32> Assignment;
-
-		if (!FSwarmTargetAssigner::Assign(Starts, Results[Index].Points, AssignSettings, Assignment))
+		EParallelForFlags Flags = EParallelForFlags::Unbalanced;
+#if WITH_DEV_AUTOMATION_TESTS
+		if (RebalanceTestResult && RebalanceTestResult->bForceSingleThread)
 		{
-			return false;
+			Flags |= EParallelForFlags::ForceSingleThread;
 		}
+#endif
 
+		// 각 작업은 자기 부위만 계산한다. ParallelFor가 반환할 때까지 Assignments와 Results의 배열을 유지한다.
+#if WITH_DEV_AUTOMATION_TESTS
+		ParallelFor(Assignments.Num(), [PartAssignments = Assignments.GetData(), bCollectAssignStats](int32 Index)
+#else
+		ParallelFor(Assignments.Num(), [PartAssignments = Assignments.GetData()](int32 Index)
+#endif
+		{
+			FPartAssignment& Assignment = PartAssignments[Index];
+			Assignment.bSuccess = FSwarmTargetAssigner::Assign(Assignment.Starts, Assignment.Targets,
+				Assignment.Settings, Assignment.TargetIndices
+#if WITH_DEV_AUTOMATION_TESTS
+				, bCollectAssignStats ? &Assignment.Stats : nullptr
+#endif
+			);
+		}, Flags);
+
+		for (const FPartAssignment& Assignment : Assignments)
+		{
+			if (!Assignment.bSuccess)
+			{
+				return false;
+			}
+		}
+#if WITH_DEV_AUTOMATION_TESTS
+		if (RebalanceTestResult || bLogLiveFindWithin)
+		{
+			AssignmentMs = (FPlatformTime::Seconds() - AssignmentStart) * 1000.0;
+		}
+#endif
+	}
+
+	for (const FPartAssignment& Assignment : Assignments)
+	{
+		const TArray<int32>& ParticleIds = PlannedMembers.FindChecked(Assignment.PartId);
 		for (int32 ParticleIndex = 0; ParticleIndex < ParticleIds.Num(); ++ParticleIndex)
 		{
 			FSwarmParticle& Particle = Placement.Particles[ParticleIds[ParticleIndex]];
-			Particle.TargetLocalPosition = Results[Index].Points[Assignment[ParticleIndex]];
+			Particle.TargetLocalPosition = Assignment.Targets[Assignment.TargetIndices[ParticleIndex]];
 			Particle.RemainingMoveTime = Particle.LocalPosition == Particle.TargetLocalPosition ? 0.0f : ReconstructionDuration;
 		}
 	}
@@ -1735,6 +2130,62 @@ bool ASwarmBossManager::RebalanceToCounts(TConstArrayView<TPair<ESwarmPartId, in
 	{
 		*OutMovement = bStillMoving;
 	}
+
+#if WITH_DEV_AUTOMATION_TESTS
+	if (bApplied && bLogLiveFindWithin)
+	{
+		FFindWithinRebalanceProfile Profile;
+		for (const FPartAssignment& Assignment : Assignments)
+		{
+			Profile.Add(Assignment.PartId, Assignment.Stats);
+		}
+		const FString Label = FString::Printf(TEXT("PIE Greedy (rebalance wall %.3f ms)"), RebalanceMs);
+		LogFindWithinProfile(*Label, AssignmentMs, Profile);
+	}
+
+	if (bApplied && !RebalanceTestResult && !PendingDominoHitParticles.IsEmpty())
+	{
+		DominoHitCapture = {};
+		DominoHitCapture.World = GetWorld();
+		DominoHitCapture.RemovedParticles = MoveTemp(PendingDominoHitParticles);
+		DominoHitCapture.Parts.Reserve(Assignments.Num());
+		for (FPartAssignment& Assignment : Assignments)
+		{
+			FDominoHitPartInput& Part = DominoHitCapture.Parts.AddDefaulted_GetRef();
+			Part.PartId = Assignment.PartId;
+			Part.Starts = MoveTemp(Assignment.Starts);
+			Part.Targets.Append(Assignment.Targets.GetData(), Assignment.Targets.Num());
+			Part.Settings = Assignment.Settings;
+			Part.LiveTargetIndices = MoveTemp(Assignment.TargetIndices);
+		}
+		DominoHitCapture.LiveRebalanceMs = RebalanceMs;
+		if (ArmedDominoHitWorld.Get() == GetWorld())
+		{
+			ArmedDominoHitWorld.Reset();
+		}
+	}
+
+	if (RebalanceTestResult && RebalanceTestResult->bRecordAssignment)
+	{
+		RebalanceTestResult->AssignmentMs = AssignmentMs;
+		RebalanceTestResult->RebalanceMs = RebalanceMs;
+		RebalanceTestResult->TargetIndicesByPart.Reset();
+		RebalanceTestResult->PartProbes.Reset();
+		for (FPartAssignment& Assignment : Assignments)
+		{
+			RebalanceTestResult->TargetIndicesByPart.Add(Assignment.PartId, MoveTemp(Assignment.TargetIndices));
+			if (RebalanceTestResult->bProbeDomino)
+			{
+				FRebalanceTestResult::FPartProbe& Probe = RebalanceTestResult->PartProbes.Add(Assignment.PartId);
+				Probe.ParticleIds = PlannedMembers.FindChecked(Assignment.PartId);
+				Probe.Starts = MoveTemp(Assignment.Starts);
+				Probe.Targets.Append(Assignment.Targets.GetData(), Assignment.Targets.Num());
+				Probe.Settings = Assignment.Settings;
+				Probe.Stats = MoveTemp(Assignment.Stats);
+			}
+		}
+	}
+#endif
 
 	UE_LOG(LogSwarmBossManager, Display,
 		TEXT("[SwarmPerf] 재분배 | %d개 생존 | %.3f ms | %s"),

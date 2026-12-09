@@ -2,6 +2,16 @@
 
 #include "CoreMinimal.h"
 
+#if WITH_DEV_AUTOMATION_TESTS
+enum class ESwarmDominoSearch : uint8
+{
+	BreadthFirst,
+	ProjectionGreedy,
+	ProjectionAStar,
+	ProjectionAStarWithDirectionLimit,
+};
+#endif
+
 // 목표 배정 설정. 길이는 cm.
 struct FSwarmAssignSettings
 {
@@ -14,8 +24,16 @@ struct FSwarmAssignSettings
 	// 한 번의 배정에서 도미노 고치기를 시도할 최대 수. 0이면 고치지 않는다(그리디 결과 그대로).
 	int32 MaxLongMoveRepairs = 50;
 
-	// 도미노에서 방향 조건별 BFS 한 번에 꺼내 볼 최대 구체 수.
+	// 도미노 탐색 한 번에 주변 목표를 검사할 최대 구체 수. 방향을 완화하는 방식은 방향 단계별로 적용한다.
 	int32 MaxSearchNodes = 4096;
+
+#if WITH_DEV_AUTOMATION_TESTS
+	// 자동화 비교에서 기본 사영 그리디를 다른 탐색 방식으로 바꿀 수 있다.
+	ESwarmDominoSearch DominoSearch = ESwarmDominoSearch::ProjectionGreedy;
+	bool bMeasureDominoHeap = false;
+	bool bCaptureGreedyAssignment = false;
+	bool bProfileFindWithin = false;
+#endif
 };
 
 // Assign() 한 번에서 각 단계에 걸린 시간(ms).
@@ -29,15 +47,52 @@ struct FSwarmAssignTimings
 	double DominoSortAndStoreMs = 0.0;
 	double DominoBFSMs = 0.0;
 	double DominoApplyMs = 0.0;
+#if WITH_DEV_AUTOMATION_TESTS
+	double DominoHeapMs = 0.0;
+#endif
 };
 
-// 방향 조건별 BFS 횟수, 실패 횟수, 꺼내 본 구체 수와 처음 만든 주변 목표 목록 수.
+// 방향 조건별 탐색 횟수, 실패 횟수, 꺼내 본 구체 수와 처음 만든 주변 목표 목록 수.
 struct FSwarmDominoPassStats
 {
 	int32 Searches = 0;
 	int32 Failures = 0;
 	int64 Expanded = 0;
 	int32 RangeQueries = 0;
+#if WITH_DEV_AUTOMATION_TESTS
+	int32 NodeLimitHits = 0;
+#endif
+};
+
+// 부위별 Assign에서 실제 격자 조회와 캐시에서 꺼낸 후보의 반복 검사를 따로 누적한다.
+struct FSwarmFindWithinStats
+{
+	uint64 SetupCycles = 0;
+	uint64 ScanCycles = 0;
+	uint64 SortCycles = 0;
+	uint64 StoreCycles = 0;
+	uint64 ReleaseCycles = 0;
+
+	int64 Calls = 0;
+	int64 VisitedCells = 0;
+	int64 OccupiedCells = 0;
+	int64 DistanceChecks = 0;
+	int64 FoundCandidates = 0;
+	int32 MaxCandidates = 0;
+	int64 FoundArrayGrowths = 0;
+	int64 OutArrayGrowths = 0;
+
+	int64 ReachableCalls = 0;
+	int64 ExaminedCandidates = 0;
+	int64 OwnTargetSkips = 0;
+	int64 VisitedSkips = 0;
+	int64 DirectionSkips = 0;
+	int64 CostSkips = 0;
+	int64 QueuedOwners = 0;
+	int64 GoalEdges = 0;
+
+	uint64 GetTotalCycles() const;
+	void Accumulate(const FSwarmFindWithinStats& Other);
 };
 
 // 배정 결과 통계. 거리는 cm.
@@ -53,8 +108,18 @@ struct FSwarmAssignStats
 	int32 GreedyLongMoves = 0;
 	int32 Repaired = 0;
 
-	// 내적 0.5, 내적 0, 방향 제한 없음 순서의 도미노 탐색 통계.
+	// 방향을 완화하는 탐색의 60도, 90도, 방향 제한 없음 단계별 통계.
 	FSwarmDominoPassStats DominoPasses[3];
+
+#if WITH_DEV_AUTOMATION_TESTS
+	// 한 번만 실행하는 무제한 A*의 통계.
+	FSwarmDominoPassStats AStarPass;
+	int32 RepairAttempts = 0;
+	int64 ChainLengthSum = 0;
+	int32 MaxChainLength = 0;
+	TArray<int32> GreedyTargetIndices;
+	FSwarmFindWithinStats FindWithin;
+#endif
 
 	// 최근접 배정의 마지막 방문 겹별 목표 수. 0은 시작 칸, 3은 3겹 이상이다.
 	int32 SearchRingCounts[4] = {};
