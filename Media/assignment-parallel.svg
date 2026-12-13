@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="194" viewBox="0 0 940 194" role="img">
+<title>같은 왼팔 구체 32개를 제거한 뒤의 목표 배정 시간</title>
+<rect width="940" height="194" rx="12" fill="#f5f8fc"/>
+<g font-family="Malgun Gothic, Apple SD Gothic Neo, sans-serif" fill="#122d47">
+<text x="20" y="31" font-size="20" font-weight="700" fill="#122d47">같은 왼팔 구체 32개를 제거한 뒤의 목표 배정 시간</text>
+<text x="20" y="55" font-size="14" font-weight="400" fill="#41586c">입력 준비부터 배정 완료까지 · NullRHI 21회 중앙값 · 두 열의 눈금은 0~18 ms</text>
+<text x="20" y="117" font-size="15" font-weight="600" fill="#122d47">2,000개</text>
+<text x="20" y="160" font-size="15" font-weight="600" fill="#122d47">10,000개</text>
+<text x="192" y="86" font-size="15" font-weight="700" fill="#12659f">직렬 (ms)</text>
+<rect x="192" y="103" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="103" width="48.99" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="117" font-size="15" font-weight="700" fill="#12659f">3.527</text>
+<rect x="192" y="146" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="146" width="223.24" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="160" font-size="15" font-weight="700" fill="#12659f">16.073</text>
+<text x="564" y="86" font-size="15" font-weight="700" fill="#08796a">병렬 (ms)</text>
+<rect x="564" y="103" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="103" width="23.38" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="117" font-size="15" font-weight="700" fill="#08796a">1.683</text>
+<rect x="564" y="146" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="146" width="111.93" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="160" font-size="15" font-weight="700" fill="#08796a">8.059</text>
+</g>
+</svg>

@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 400" width="920" height="400" role="img" aria-labelledby="title desc">
+  <title id="title">팔의 연결점과 회전 중심</title>
+  <desc id="desc">팔의 윗면 중앙 J를 중심으로 팔을 90도 들어 올리면 왼쪽 모서리 A는 J 아래로, 팔 중심은 J 오른쪽으로 이동한다.</desc>
+  <rect width="920" height="400" rx="14" fill="#f6f8fb"/>
+  <path d="M460 22V330M24 340H896" stroke="#ccd7e3"/>
+  <g font-family="Malgun Gothic, Apple SD Gothic Neo, sans-serif" font-size="17" fill="#18334c">
+    <g font-size="20" font-weight="bold">
+      <text x="32" y="40">기본 자세</text>
+      <text x="490" y="40">팔을 옆으로 90° 들었을 때</text>
+    </g>
+    <g fill="#dde5ee" stroke="#93a6b9" stroke-width="2">
+      <rect x="74" y="84" width="124" height="224" rx="6"/>
+      <rect x="489" y="84" width="124" height="224" rx="6"/>
+    </g>
+    <text x="118" y="202">몸통</text>
+    <text x="533" y="202">몸통</text>
+    <rect x="647" y="120" width="68" height="188" fill="none" stroke="#93a6b9" stroke-width="2" stroke-dasharray="6 5"/>
+    <g fill="#d4eafb" stroke="#266397" stroke-width="2">
+      <rect x="232" y="120" width="68" height="188"/>
+      <rect x="681" y="86" width="188" height="68"/>
+    </g>
+    <path d="M198 120H232M613 120H647" stroke="#a34b09" stroke-width="2" stroke-dasharray="4 3"/>
+    <path d="M266 120V214M681 120H775" stroke="#266397" stroke-width="2"/>
+    <path d="M681 214A94 94 0 0 0 775 120" stroke="#266397" stroke-width="2" fill="none" stroke-dasharray="5 4"/>
+    <path d="M764 138L774 126L779 141Z" fill="#266397"/>
+    <g fill="#a34b09">
+      <path d="M232 112l8 8-8 8-8-8Z M681 146l8 8-8 8-8-8Z M59 362l8 8-8 8-8-8Z"/>
+      <text x="214" y="102">A</text><text x="693" y="177">A′</text>
+    </g>
+    <g fill="#007469">
+      <circle cx="266" cy="120" r="8"/><circle cx="681" cy="120" r="8"/><circle cx="378" cy="370" r="8"/>
+      <text x="260" y="102">J</text><text x="661" y="112">J</text>
+    </g>
+    <g fill="#184a80">
+      <circle cx="266" cy="214" r="6"/><circle cx="775" cy="120" r="6"/><circle cx="633" cy="370" r="6"/>
+      <text x="275" y="238">P₀</text><text x="790" y="126">P</text>
+    </g>
+    <text x="80" y="376">A → A′　팔의 연결점</text>
+    <text x="398" y="376">J　회전 중심</text>
+    <text x="653" y="376">P₀ → P　팔의 중심</text>
+  </g>
+</svg>

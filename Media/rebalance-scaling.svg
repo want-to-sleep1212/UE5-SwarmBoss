@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="323" viewBox="0 0 940 323" role="img">
+<title>구체 수를 늘렸을 때의 재분배 비용</title>
+<rect width="940" height="323" rx="12" fill="#f5f8fc"/>
+<g font-family="Malgun Gothic, Apple SD Gothic Neo, sans-serif" fill="#122d47">
+<text x="20" y="31" font-size="20" font-weight="700" fill="#122d47">구체 수를 늘렸을 때의 재분배 비용</text>
+<text x="20" y="55" font-size="14" font-weight="400" fill="#41586c">직렬 배정 · 규모별 PIE 10회 중앙값 · 두 열의 눈금은 0~18 ms</text>
+<text x="20" y="117" font-size="15" font-weight="600" fill="#122d47">2,000개</text>
+<text x="20" y="160" font-size="15" font-weight="600" fill="#122d47">4,000개</text>
+<text x="20" y="203" font-size="15" font-weight="600" fill="#122d47">6,000개</text>
+<text x="20" y="246" font-size="15" font-weight="600" fill="#122d47">8,000개</text>
+<text x="20" y="289" font-size="15" font-weight="600" fill="#122d47">10,000개</text>
+<text x="192" y="86" font-size="15" font-weight="700" fill="#12659f">재분배 전체 (ms)</text>
+<rect x="192" y="103" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="103" width="48.61" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="117" font-size="15" font-weight="700" fill="#12659f">3.50</text>
+<rect x="192" y="146" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="146" width="81.81" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="160" font-size="15" font-weight="700" fill="#12659f">5.89</text>
+<rect x="192" y="189" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="189" width="129.72" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="203" font-size="15" font-weight="700" fill="#12659f">9.34</text>
+<rect x="192" y="232" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="232" width="172.22" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="246" font-size="15" font-weight="700" fill="#12659f">12.40</text>
+<rect x="192" y="275" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="275" width="230.97" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="289" font-size="15" font-weight="700" fill="#12659f">16.63</text>
+<text x="564" y="86" font-size="15" font-weight="700" fill="#08796a">부위별 직렬 배정 합계 (ms)</text>
+<rect x="564" y="103" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="103" width="32.78" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="117" font-size="15" font-weight="700" fill="#08796a">2.36</text>
+<rect x="564" y="146" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="146" width="57.64" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="160" font-size="15" font-weight="700" fill="#08796a">4.15</text>
+<rect x="564" y="189" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="189" width="93.33" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="203" font-size="15" font-weight="700" fill="#08796a">6.72</text>
+<rect x="564" y="232" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="232" width="123.61" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="246" font-size="15" font-weight="700" fill="#08796a">8.90</text>
+<rect x="564" y="275" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="275" width="170.56" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="289" font-size="15" font-weight="700" fill="#08796a">12.28</text>
+</g>
+</svg>

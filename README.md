@@ -1,48 +1,78 @@
-# 군체 보스
+# 군체 보스 | Unreal Engine 5.7 · C++
 
-Unreal Engine 5.7과 C++로 개발 중인 군체 보스 기술 데모입니다. 개별 구체들이 모여 거인 하나를 이룹니다. 투사체가 군체를 관통하면 경로에 있던 구체들이 사라집니다. 남은 구체들은 부위 사이를 이동해 빈자리를 채우고, 거인은 원래의 비율을 유지하며 작아집니다.
+**개발 인원** 1인 · **개발 기간** 2026.11.09 ~ 진행 중
 
-향후에는 거인을 구성하는 구체들이 재배치되어 여러 자루의 검으로 변하는 기능을 추가할 계획입니다.
+구체 10,000개가 하나의 거인으로 움직입니다. 투사체가 팔을 관통하면 맞은 구체만 사라지고, 남은 구체들이 부위 사이를 이동해 팔을 채웁니다. 구체의 크기는 그대로여서 거인은 체형을 유지하며 작아집니다.
 
-## 시연
+관통이 끝나면 **한 프레임 안에 이동할 구체와 각자의 목적지를 정하고 첫 이동까지 반영합니다.** 구체와 목표점이 각각 10,000개라면 전수 비교에 필요한 거리 계산은 1억 번입니다. 실제로는 먼저 구체의 소속 부위를 정한 뒤, 해당 부위의 공간 격자에서 가까운 후보부터 탐색합니다.
 
-![구체 10,000개 군체의 피격 후 재구성](Media/swarm-hit-reconstruction-10000.gif)
+| 피격 후 재구성 · 확대 영상 (0.7배속) | 관절을 이용한 점프 공격 |
+| :---: | :---: |
+| <img src="Media/swarm-reconstruction-closeup-10000.gif" width="680" alt="탄이 관통한 자리를 주변 구체들이 채우는 모습"> | <img src="Media/jump-attack-10000.gif" width="300" alt="거인이 몸을 숙이고 도약한 뒤 착지하는 동작"> |
 
-[시연 영상](https://youtu.be/WgvwN_u2ToU)
+[시연 영상 보기](https://youtu.be/WgvwN_u2ToU)
 
-## 개발 환경 및 기술
+## 구현 범위
 
-| 구분 | 사용 기술 |
+| 구분 | 내용 |
 | --- | --- |
-| 엔진·언어 | Unreal Engine 5.7, C++ |
-| 렌더링 | Instanced Static Mesh (ISM) |
-| 형상 정의 | Data Asset |
-| 구체 배치 | 3D Poisson Disk Sampling |
+| 기반 템플릿 | Unreal Engine First Person C++ |
+| 템플릿 활용 | 기본 캐릭터 이동과 시점 조작 |
+| 직접 구현 | 군체 형상 생성, 개별 구체 피격과 재구성, 관절 제어와 점프 공격, 조준선과 투사체 |
+| 검증 및 최적화 | 자동화 테스트, Unreal Insights 계측과 병목 분석, 부위별 목표 배정 병렬화 및 탐색 개선 |
 
-## 핵심 시스템
+## 핵심 설계
 
-### [군체 형상 생성](Docs/SwarmGeneration.md)
+한 발이 팔과 몸통을 차례로 관통할 때 팔부터 복구하면, 탄이 몸통에 닿는 순간 이미 움직이던 구체들의 목적지를 다시 정해야 합니다. 그래서 맞은 구체는 즉시 제거하고, 진행 중인 관통이 모두 끝나면 남은 구체의 이동 계획을 한 번만 계산합니다.
 
-구체를 부위별 가중치에 따라 나누고, 각 도형 안에 최소 간격을 지켜 배치한 뒤 연결점에 맞춰 거인을 조립합니다.
-
-### [피격과 재구성](Docs/HitAndReconstruction.md)
-
-투사체의 이동 경로를 부위별 공간 격자에서 조회해 맞은 구체를 즉시 제거합니다. 한 발의 관통이 끝나면 관절 가까이의 구체를 부족한 부위로 보내고, 남은 구체를 새 목표 위치에 배정합니다.
-
-### [프로파일링](Docs/Profiling.md)
-
-Unreal Insights로 재분배 비용을 분석해 초기 목표점을 재사용하고, 부위별 목표 배정을 병렬화했습니다. 도미노 탐색에는 방향 제한 사영 그리디를 적용했습니다. 군체 구체의 Chaos 충돌을 끄고 피격을 격자 조회로 전환해 ISM 위치 갱신에서 충돌 바디 동기화 비용을 없앴습니다.
-
-구체 2,000개로 시작한 초기와 최신 에디터 플레이를 비교했습니다. 중앙값 기준으로 재분배는 **61.61 ms → 1.65 ms**로 약 **97%**, 재분배를 포함한 게임 스레드 전체 프레임은 **76.39 ms → 9.94 ms**로 약 **87%** 줄었습니다.
-
-각 기록에서 재분배가 가장 오래 걸린 프레임을 골랐을 때, 재분배는 **66.07 ms → 2.56 ms**로 약 **96%**, 같은 프레임의 게임 스레드 전체 시간은 **80.52 ms → 13.52 ms**로 약 **83%** 줄었습니다. [최신 2,000개 측정](Docs/Profiling2.md#6-구체-2000개에서-재확인)
-
-별도로 측정한 Windows Development 패키지에서, 재분배가 포함된 게임 스레드 프레임의 중앙값은 시작 구체 **2,000개에서 7.38 ms**, **10,000개에서 10.64 ms**였습니다. [패키징 실행본 측정](Docs/Profiling2.md#7-windows-패키징-실행본-측정)
-
-## 대표 소스 위치
-
-| 영역 | 주요 소스 |
+| 설계 조건 | 구현 방식 |
 | --- | --- |
-| 피격 처리 | [SwarmProjectile.cpp](Source/SwarmBoss/Projectiles/SwarmProjectile.cpp), [SwarmParticleStore.cpp](Source/SwarmBoss/Swarm/SwarmParticleStore.cpp) |
-| 재구성 및 목표 배정 | [SwarmBossManager.cpp](Source/SwarmBoss/Boss/SwarmBossManager.cpp), [SwarmTransferPlanner.cpp](Source/SwarmBoss/Boss/SwarmTransferPlanner.cpp), [SwarmTargetAssigner.cpp](Source/SwarmBoss/Swarm/SwarmTargetAssigner.cpp) |
-| 형상 정의와 배치 | [SwarmFormDefinition.h](Source/SwarmBoss/Boss/SwarmFormDefinition.h), [SwarmShapeSampler.cpp](Source/SwarmBoss/Swarm/SwarmShapeSampler.cpp) |
+| 관절 회전 중 개별 구체 피격 | 부위별 로컬 격자에서 피격 후보를 찾고, 인스턴스 교환 삭제로 인스턴스 번호가 바뀌어도 `ParticleId`로 구체를 추적합니다. |
+| 한쪽 팔에 손실이 집중돼도 체형 유지 | 부위별 가중치로 생존 구체의 몫을 다시 정합니다. 부위 트리의 말단부터 초과량과 부족량을 합산해 관절마다 이동할 수량을 구합니다. |
+| 형상 축소 후에도 목표점 간격 유지 | 3D Poisson Disk Sampling으로 얻은 점 중 새 경계 안에 남은 점을 좌표 그대로 재사용합니다. |
+| 재구성 중에도 관절 동작 유지 | 부위별 Instanced Static Mesh(ISM)를 회전시키면서 구체는 부위 안에서 따로 이동시킵니다. 소속이나 관절 위치가 바뀌면 기존 월드 위치를 새 부위의 로컬 좌표로 변환합니다. |
+
+### 구체별 목적지 결정
+
+목표점마다 가장 가까운 미배정 구체를 고르면 마지막 구체에 먼 목표만 남을 수 있습니다. 도착 시간이 같아 이 구체만 빠르게 형상을 가로지릅니다. 이때 이웃끼리 목표를 연쇄적으로 교환하는 [도미노 보정](Docs/HitAndReconstruction.md#긴-이동을-여러-구체로-나누기)으로 긴 이동을 나눕니다.
+
+### 병렬 처리 범위
+
+부위 간 이전 계획을 확정하면 왼팔의 배정 결과가 오른팔에 영향을 주지 않습니다. 이 시점부터 최근접 배정과 도미노 보정을 부위별 `ParallelFor`로 실행합니다. 모든 부위가 성공하면 게임 스레드에서 결과와 첫 이동을 반영합니다. [자동화 테스트](Source/SwarmBoss/Swarm/SwarmRebalanceAssignmentTests.cpp#L78)로 직렬·병렬 실행에서 같은 구체가 같은 목표를 받는지 비교했습니다.
+
+## 성능 최적화
+
+**측정 PC** · Windows 11 · Ryzen 5 5600 · GeForce RTX 4060 · DDR4 24 GB
+
+구체 2,000개로 시작한 에디터 플레이에서 [재분배가 일어난 17프레임](Docs/Profiling.md#7-ism-쓰기-병목과-물리-작업-대기)을 Unreal Insights로 분석했습니다. 중앙값 기준으로 좌표 계산은 0.04 ms였지만 ISM에 위치를 쓰는 데 4.17 ms가 걸렸습니다. 그중 **3.37 ms가 Chaos 충돌 바디 갱신**에 쓰였습니다.
+
+군체 ISM의 충돌을 끄고 피격 판정을 부위별 공간 격자로 옮겼습니다. 이후 구체 수를 10,000개까지 늘리자 목표 배정이 가장 오래 걸려 부위별 병렬화와 탐색 순서 개선을 차례로 적용했습니다.
+
+| 시작 구체 수 | 에디터 플레이에서 비교한 단계 | 재분배 중앙값 |
+| ---: | --- | ---: |
+| [2,000개](Docs/Profiling2.md#초기-기록과-같은-기준으로-비교하기) | 초기 7회 → 최적화 후 20회 | **61.61 → 1.65 ms** |
+| [10,000개](Docs/Profiling2.md#4-구체-10000개-pie에서-세-단계-비교) | 직렬 BFS → 병렬 BFS → 병렬 사영 그리디 (각 10회) | **16.63 → 10.55 → 6.78 ms** |
+
+재분배는 이동 계획부터 첫 위치 갱신까지의 시간입니다. 각 단계는 피격 위치와 제거 수가 다른 별도 플레이 기록입니다. [동일 입력 비교](Docs/Profiling2.md#같은-피격-입력에서-직렬병렬-비교)는 따로 진행했습니다.
+
+[Windows Development 실행본](Docs/Profiling2.md#7-windows-패키징-실행본-측정)에서 10,000개로 시작한 플레이의 **게임 스레드 전체 프레임 시간**도 측정했습니다.
+
+| 집계 범위 | 프레임 수 | 중앙값 | 최대 |
+| --- | ---: | ---: | ---: |
+| 재분배가 실행된 프레임 | 64 | 10.64 ms | 12.51 ms |
+| 첫 피격부터 마지막 피격까지 전체 구간 | 3,561 | 10.54 ms | 18.99 ms |
+
+## 기술 문서와 대표 소스
+
+| 문서 | 주요 내용 | 구현 |
+| --- | --- | --- |
+| [군체 형상 생성과 관절 제어](Docs/SwarmGeneration.md) | 시스템 구조, 샘플링 검증, 관절 피벗과 착지점 계산 | [형상 샘플러](Source/SwarmBoss/Swarm/SwarmShapeSampler.cpp) |
+| [피격과 재구성](Docs/HitAndReconstruction.md) | 구체 ID 관리, 부위 트리의 수량 계산 예시, 목표 교환 그래프 | [이동 계획](Source/SwarmBoss/Boss/SwarmTransferPlanner.cpp) |
+| [프로파일링 1](Docs/Profiling.md) | ISM 갱신과 물리 작업 대기 분석, 피격 격자 전환 | [보스 관리자](Source/SwarmBoss/Boss/SwarmBossManager.cpp#L1830) |
+| [프로파일링 2](Docs/Profiling2.md) | 동일 입력에서 병렬화와 탐색 방식 비교, 실행본의 프레임 분포 | [목표 배정](Source/SwarmBoss/Swarm/SwarmTargetAssigner.cpp#L811) |
+
+## 저장소 구성
+
+군체 보스의 주요 코드는 [Boss](Source/SwarmBoss/Boss), [Swarm](Source/SwarmBoss/Swarm), [Projectiles](Source/SwarmBoss/Projectiles)에 있습니다. `Variant_Horror`와 `Variant_Shooter`는 First Person 템플릿에 포함된 예제입니다.
+
+저장소에는 C++ 소스와 테스트, 시연 자료, 측정 결과를 담았습니다. 시연 맵 실행에 필요한 `.uproject`, 설정과 콘텐츠 에셋은 포함하지 않습니다.

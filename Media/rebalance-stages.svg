@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="237" viewBox="0 0 940 237" role="img">
+<title>구체 10,000개에서 배정과 탐색을 바꾼 결과</title>
+<rect width="940" height="237" rx="12" fill="#f5f8fc"/>
+<g font-family="Malgun Gothic, Apple SD Gothic Neo, sans-serif" fill="#122d47">
+<text x="20" y="31" font-size="20" font-weight="700" fill="#122d47">구체 10,000개에서 배정과 탐색을 바꾼 결과</text>
+<text x="20" y="55" font-size="14" font-weight="400" fill="#41586c">단계별 PIE 10회 중앙값 · 두 열의 눈금은 0~28 ms · 게임 스레드 시간에 재분배 포함</text>
+<text x="20" y="117" font-size="15" font-weight="600" fill="#122d47">직렬 + BFS</text>
+<text x="20" y="160" font-size="15" font-weight="600" fill="#122d47">병렬 + BFS</text>
+<text x="20" y="203" font-size="15" font-weight="600" fill="#122d47">병렬 + 사영 그리디</text>
+<text x="192" y="86" font-size="15" font-weight="700" fill="#12659f">재분배 전체 (ms)</text>
+<rect x="192" y="103" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="103" width="148.48" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="117" font-size="15" font-weight="700" fill="#12659f">16.63</text>
+<rect x="192" y="146" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="146" width="94.20" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="160" font-size="15" font-weight="700" fill="#12659f">10.55</text>
+<rect x="192" y="189" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="192" y="189" width="60.54" height="17" rx="3" fill="#12659f"/>
+<text x="452" y="203" font-size="15" font-weight="700" fill="#12659f">6.78</text>
+<text x="564" y="86" font-size="15" font-weight="700" fill="#08796a">게임 스레드 전체 프레임 (ms)</text>
+<rect x="564" y="103" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="103" width="235.36" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="117" font-size="15" font-weight="700" fill="#08796a">26.36</text>
+<rect x="564" y="146" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="146" width="188.30" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="160" font-size="15" font-weight="700" fill="#08796a">21.09</text>
+<rect x="564" y="189" width="250" height="17" rx="3" fill="#dee7ef"/>
+<rect x="564" y="189" width="140.18" height="17" rx="3" fill="#08796a"/>
+<text x="824" y="203" font-size="15" font-weight="700" fill="#08796a">15.70</text>
+</g>
+</svg>
