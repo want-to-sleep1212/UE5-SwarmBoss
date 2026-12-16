@@ -10,7 +10,7 @@
 | :---: | :---: |
 | <img src="Media/swarm-reconstruction-closeup-10000.gif" width="680" alt="탄이 관통한 자리를 주변 구체들이 채우는 모습"> | <img src="Media/jump-attack-10000.gif" width="300" alt="거인이 몸을 숙이고 도약한 뒤 착지하는 동작"> |
 
-[시연 영상 보기](https://youtu.be/WgvwN_u2ToU)
+[시연 영상 보기](https://youtu.be/aqqaumGMNl4)
 
 ## 구현 범위
 
